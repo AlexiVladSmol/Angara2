@@ -98,6 +98,11 @@ systemctl status angara.service angara-control.service
 journalctl -u angara.service -n 30 --no-pager
 ```
 
+`enable angara-control.service` создаёт ссылку в `angara.service.wants`, а не в
+`multi-user.target.wants`. Поэтому последующий `start`/`restart
+angara.service` поднимает writer вместе с прокси; `disable
+angara-control.service` по-прежнему полностью отключает writer.
+
 Начальный конфиг слушает только `127.0.0.1:3128`, разрешает источник
 loopback и не содержит ни одного allow-правила запроса. Поэтому любой
 запрос получает `403` до DNS/подключения к origin. Проверьте это на
@@ -303,6 +308,11 @@ Angara прекращает accept, закрывает idle pool, ждёт ак�
 освобождается до завершения процесса. systemd не должен посылать SIGKILL в
 пределах 315 с.
 
+`systemctl restart` под нагрузкой также останавливает accept и ждёт активные
+соединения до `shutdown_timeout_ms`; возможен простой до этого срока. Для
+смены ACL, users-файла и совместимых лимитов используйте `reload`, а не
+`restart`.
+
 ## 7. Обновление A → B → A
 
 Обновление выполняет явную остановку A только после проверки B. Подготовьте
@@ -332,6 +342,11 @@ sudo /usr/local/sbin/angaractl upgrade \
 ```sh
 sudo /usr/local/sbin/angaractl rollback --confirm
 ```
+
+Обновление и откат, меняющие unit-файлы, выполняют
+`systemctl reenable angara-control.service`, если writer был включён: ссылка
+переносится из `multi-user.target.wants` в `angara.service.wants`. Writer,
+который был выключен или замаскирован, остаётся выключенным.
 
 Откат переключает `current` на предыдущий release-каталог, восстанавливает
 unit/служебный скрипт выбранной версии, запускает сервис и проверяет запрос.
@@ -623,7 +638,10 @@ angara tui --socket /run/angara/control.sock
 `a/e/d` — добавить/изменить/удалить, `J/K` — порядок правил, `c/A` —
 проверить/применить конфигурацию. Базовые действия помещаются в 80×24;
 на широком экране список и карточка рядом, на узком — карточка отдельно.
-После `Esc`/ошибки/обрыва терминал восстанавливается.
+После `Esc`/ошибки/обрыва терминал восстанавливается. `SIGTERM`, `SIGHUP` и
+`SIGQUIT` также завершают панель штатно: терминал восстанавливается, код
+выхода — `128 + сигнал` (143, 129 и 131 соответственно). После `SIGKILL`
+восстановление невозможно; выполните `reset` в терминале.
 
 Пароль вводится только в скрытом поле формы и передаётся по локальному
 сокету в одном запросе. Он не попадает в argv, окружение, историю команд,
@@ -729,6 +747,8 @@ reload. При `restart_required` активная политика остаёт
 
 ```sh
 systemctl status angara.service angara-control.service
+systemctl is-enabled angara-control.service
+test -L /etc/systemd/system/angara.service.wants/angara-control.service
 ls -l /run/angara/control.sock /run/angara/control-read.sock
 runuser -u angara -- test -r /etc/angara/angara.toml
 sudo -u nobody test -r /run/angara/control.sock && echo unexpected
@@ -751,7 +771,7 @@ sudo -u nobody test -r /run/angara/control.sock && echo unexpected
 | клиент получает 407 | нет/неверные credentials; проверьте `users.local.toml` и `auth` listener |
 | клиент получает 403 | нет allow-правила ACL, запрещён source/domain/IP/port или сработал default deny |
 | TLS-клиент получает ошибку сертификата | проверьте CA/имя/срок; не отключайте проверку на клиенте |
-| сервис ушёл в start-limit | `systemctl reset-failed angara`; устраните конфигурацию/порт, затем `systemctl restart angara.service` (restart передаётся writer-у через `PartOf=`) |
+| сервис ушёл в start-limit | `systemctl reset-failed angara.service`; устраните конфигурацию/порт, затем `systemctl start angara.service`. systemd пишет `angara.service: Start request repeated too quickly.` Writer поднимется сам, если он включён (`systemctl is-enabled angara-control.service`); проверьте оба сокета из §11.7 |
 | `Too many open files` | `LimitNOFILE=16384`; проверьте `log_dropped`, активные соединения и pool |
 | журнал не содержит записей | `observability.log_level`, journald, `log_dropped`; `serve` пишет JSON только в stderr/journal |
 

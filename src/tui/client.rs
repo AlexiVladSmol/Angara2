@@ -114,6 +114,9 @@ pub enum Update {
     Connected,
     Disconnected(String),
     Snapshot(Snapshot),
+    /// Snapshot returned by `RefreshAll`; applying it must not request
+    /// another full refresh.
+    RefreshSnapshot(Snapshot),
     Status(StatusSnapshot),
     Connections(ConnectionsPage),
     Users(UsersPage),
@@ -194,72 +197,99 @@ fn request_loop(
         if stopped.load(Ordering::Acquire) {
             return;
         }
-        let update = execute(&socket, command);
-        if updates.send(update).is_err() {
-            return;
-        }
-        if stopped.load(Ordering::Acquire) {
-            return;
+        for update in execute(&socket, command) {
+            if updates.send(update).is_err() {
+                return;
+            }
+            if stopped.load(Ordering::Acquire) {
+                return;
+            }
         }
     }
 }
 
-fn execute(socket: &std::path::Path, command: Command) -> Update {
+fn execute(socket: &std::path::Path, command: Command) -> Vec<Update> {
     match command {
-        Command::RefreshAll {
-            connections_offset,
-            users_offset,
-            blocks_offset,
-            access_section,
-        } => {
-            let mut last = Update::Connected;
-            for (op, args) in [
-                ("snapshot", Map::new()),
-                (
-                    "connections",
-                    json!({"limit": 100, "offset": connections_offset})
-                        .as_object()
-                        .cloned()
-                        .unwrap_or_default(),
-                ),
-                (
-                    "users",
-                    json!({"limit": 100, "offset": users_offset})
-                        .as_object()
-                        .cloned()
-                        .unwrap_or_default(),
-                ),
-                (
-                    "blocks",
-                    json!({"limit": 100, "offset": blocks_offset})
-                        .as_object()
-                        .cloned()
-                        .unwrap_or_default(),
-                ),
-                (
-                    "access",
-                    json!({"section": access_section, "limit": 100})
-                        .as_object()
-                        .cloned()
-                        .unwrap_or_default(),
-                ),
-                ("config", Map::new()),
-                (
-                    "events",
-                    json!({"limit": 100})
-                        .as_object()
-                        .cloned()
-                        .unwrap_or_default(),
-                ),
-            ] {
-                match request(socket, op, Value::Object(args), Duration::from_secs(6)) {
-                    Ok(value) => {
-                        last = decode(op, value).unwrap_or(last);
-                    }
-                    Err(error) => return Update::Error(error),
-                }
+        Command::RefreshAll { .. } => execute_refresh_all(socket, command),
+        command => vec![execute_one(socket, command)],
+    }
+}
+
+fn execute_refresh_all(socket: &std::path::Path, command: Command) -> Vec<Update> {
+    let Command::RefreshAll {
+        connections_offset,
+        users_offset,
+        blocks_offset,
+        access_section,
+    } = command
+    else {
+        unreachable!("execute_refresh_all requires RefreshAll");
+    };
+    let mut updates = Vec::with_capacity(7);
+    for (op, args) in [
+        ("snapshot", Map::new()),
+        (
+            "connections",
+            json!({"limit": 100, "offset": connections_offset})
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+        ),
+        (
+            "users",
+            json!({"limit": 100, "offset": users_offset})
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+        ),
+        (
+            "blocks",
+            json!({"limit": 100, "offset": blocks_offset})
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+        ),
+        (
+            "access",
+            json!({"section": access_section, "limit": 100})
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+        ),
+        ("config", Map::new()),
+        (
+            "events",
+            json!({"limit": 100})
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+        ),
+    ] {
+        match request(socket, op, Value::Object(args), Duration::from_secs(6)) {
+            Ok(value) => {
+                let Some(update) = decode(op, value) else {
+                    updates.push(protocol_error());
+                    return updates;
+                };
+                updates.push(if let Update::Snapshot(snapshot) = update {
+                    Update::RefreshSnapshot(snapshot)
+                } else {
+                    update
+                });
             }
-            last
+            Err(error) => {
+                updates.push(Update::Error(error));
+                return updates;
+            }
+        }
+    }
+    updates
+}
+
+fn execute_one(socket: &std::path::Path, command: Command) -> Update {
+    match command {
+        Command::RefreshAll { .. } => {
+            unreachable!("RefreshAll is handled by execute")
         }
         Command::RefreshStatus => {
             match request(socket, "status", Value::Null, Duration::from_secs(6)) {
@@ -721,6 +751,208 @@ fn connect_with_retry(socket: &std::path::Path, stopped: &AtomicBool) -> Option<
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    fn test_socket_path() -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        std::env::temp_dir().join(format!(
+            "angara-tui-test-{}-{}.sock",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ))
+    }
+
+    fn snapshot(cursor: u64) -> Snapshot {
+        Snapshot {
+            proxy: crate::control_protocol::ProxySnapshot {
+                api_version: API_VERSION,
+                instance_id: "test".to_owned(),
+                generation: 2,
+                config_version: "sha256:00".to_owned(),
+                users_version: None,
+                config_path: "/etc/angara/angara.toml".to_owned(),
+                users_path: None,
+                status: crate::control::StatusSnapshot {
+                    lifecycle: crate::control::Lifecycle::Running,
+                    generation: 2,
+                    config_version: "sha256:00".to_owned(),
+                    users_version: None,
+                    live_generations: 1,
+                    uptime_ms: 1,
+                    worker_threads: 1,
+                    listeners: Vec::new(),
+                    egress: Vec::new(),
+                    max_client_connections: 1,
+                    max_connections: 1,
+                    client_active: 0,
+                    outbound_active: 0,
+                    tls_active: 0,
+                    connect_active: 0,
+                    auth_active: 0,
+                    dns_active: 0,
+                    pool_idle: 0,
+                    pool_leased: 0,
+                    reload_busy: false,
+                    last_reload: None,
+                },
+                access: crate::control::AccessSummary {
+                    source_allow: Vec::new(),
+                    rule_count: 0,
+                    ip_rule_count: 0,
+                    ip_default: "deny".to_owned(),
+                },
+                routing: crate::control_protocol::RoutingSummary {
+                    default_egress: "system".to_owned(),
+                    default_parent: None,
+                    rule_count: 0,
+                },
+                counters: crate::control_protocol::CounterSummary::default(),
+                user_count: 2,
+                block_count: 0,
+                connection_count: 0,
+                limits: crate::control_protocol::ApiLimits::default(),
+            },
+            event_cursor: cursor,
+            writable: true,
+        }
+    }
+
+    fn result_for(op: &str) -> Value {
+        match op {
+            "snapshot" => serde_json::to_value(snapshot(7)).expect("snapshot"),
+            "connections" => json!({"connections": [], "offset": 0, "total": 0}),
+            "users" => json!({"users": [], "offset": 0, "total": 0}),
+            "blocks" => json!({"blocks": [], "offset": 0, "total": 0}),
+            "access" => json!({
+                "section": "summary",
+                "source_allow": [],
+                "rules": [],
+                "ip_rules": [],
+                "ip_default": "deny",
+                "offset": 0,
+                "total": 0
+            }),
+            "config" => json!({
+                "config_path": "/etc/angara/angara.toml",
+                "users_path": null,
+                "active_config_version": "sha256:00",
+                "disk_config_version": "sha256:00",
+                "active_users_version": null,
+                "disk_users_version": null,
+                "generation": 1,
+                "last_reload": null,
+                "writable": true,
+                "valid": true
+            }),
+            "events" => json!({
+                "events": [],
+                "next_cursor": 0,
+                "resync_required": false
+            }),
+            other => panic!("unexpected operation: {other}"),
+        }
+    }
+
+    fn serve(listener: UnixListener, responses: usize) {
+        for _ in 0..responses {
+            let (mut stream, _) = listener.accept().expect("accept test request");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone test stream"));
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("read test request");
+            let request: Value = serde_json::from_str(&line).expect("parse test request");
+            let op = request["op"].as_str().expect("request op");
+            let response = json!({
+                "v": API_VERSION,
+                "id": request["id"].clone(),
+                "ok": true,
+                "result": result_for(op),
+                "event_cursor": 7
+            });
+            stream
+                .write_all(serde_json::to_string(&response).unwrap().as_bytes())
+                .expect("write test response");
+            stream.write_all(b"\n").expect("write test newline");
+        }
+    }
+
+    fn refresh_all() -> Command {
+        Command::RefreshAll {
+            connections_offset: 0,
+            users_offset: 0,
+            blocks_offset: 0,
+            access_section: "summary".to_owned(),
+        }
+    }
+
+    #[test]
+    fn refresh_all_returns_every_response_and_uses_the_refresh_snapshot() {
+        let path = test_socket_path();
+        let listener = UnixListener::bind(&path).expect("bind test socket");
+        let server = std::thread::spawn(move || serve(listener, 7));
+        let updates = execute(&path, refresh_all());
+        server.join().expect("test server");
+        let _ = std::fs::remove_file(&path);
+
+        // Stand-in for the snapshot after user.add: generation and user count
+        // changed, and the overview model must see those values.
+        assert_eq!(updates.len(), 7);
+        assert!(matches!(updates[0], Update::RefreshSnapshot(_)));
+        let Update::RefreshSnapshot(snapshot) = &updates[0] else {
+            unreachable!("first update must be a refresh snapshot");
+        };
+        assert_eq!(snapshot.proxy.generation, 2);
+        assert_eq!(snapshot.proxy.user_count, 2);
+        let mut model = crate::tui::viewmodel::ViewModel::new();
+        model.apply_refresh_snapshot(snapshot.clone());
+        assert_eq!(
+            model.status.as_ref().map(|status| status.generation),
+            Some(2)
+        );
+        assert_eq!(
+            model
+                .snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.proxy.user_count),
+            Some(2)
+        );
+        assert!(matches!(updates[1], Update::Connections(_)));
+        assert!(matches!(updates[2], Update::Users(_)));
+        assert!(matches!(updates[3], Update::Blocks(_)));
+        assert!(matches!(updates[4], Update::Access(_)));
+        assert!(matches!(updates[5], Update::Config(_)));
+        assert!(matches!(updates[6], Update::Events(_)));
+        assert!(
+            !updates
+                .iter()
+                .any(|update| matches!(update, Update::Snapshot(_)))
+        );
+    }
+
+    #[test]
+    fn refresh_snapshot_does_not_trigger_another_full_refresh() {
+        assert!(crate::tui::update_requires_refresh_all(&Update::Snapshot(
+            snapshot(1)
+        )));
+        assert!(!crate::tui::update_requires_refresh_all(
+            &Update::RefreshSnapshot(snapshot(1))
+        ));
+    }
+
+    #[test]
+    fn refresh_all_keeps_partial_responses_before_an_error() {
+        let path = test_socket_path();
+        let listener = UnixListener::bind(&path).expect("bind test socket");
+        let server = std::thread::spawn(move || serve(listener, 2));
+        let updates = execute(&path, refresh_all());
+        server.join().expect("test server");
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(updates.len(), 3);
+        assert!(matches!(updates[0], Update::RefreshSnapshot(_)));
+        assert!(matches!(updates[1], Update::Connections(_)));
+        assert!(matches!(updates[2], Update::Error(_)));
+    }
 
     #[test]
     fn password_requests_are_serialized_without_value_or_reallocation() {

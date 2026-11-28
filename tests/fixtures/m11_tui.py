@@ -5,7 +5,9 @@ import argparse
 import fcntl
 import os
 import pty
+import re
 import select
+import shlex
 import signal
 import struct
 import sys
@@ -54,13 +56,40 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", required=True)
     parser.add_argument("--socket", required=True)
-    parser.add_argument("--mode", choices=["connected", "disconnected"], required=True)
+    parser.add_argument(
+        "--mode",
+        choices=["connected", "disconnected", "signal-term", "signal-hup", "signal-quit"],
+        required=True,
+    )
     args = parser.parse_args()
+    binary_quote = shlex.quote(args.binary)
+    socket_quote = shlex.quote(args.socket)
 
     os.environ["TERM"] = "xterm-256color"
     pid, master = pty.fork()
     if pid == 0:
         try:
+            if args.mode.startswith("signal-"):
+                signal_name = args.mode.rsplit("-", 1)[1].upper()
+                script = f"""
+before=$(stty -g)
+{binary_quote} tui --socket {socket_quote} </dev/tty >/dev/tty 2>&1 &
+child=$!
+sleep 1
+started=$(date +%s%N)
+kill -{signal_name} "$child"
+wait "$child"
+code=$?
+finished=$(date +%s%N)
+after=$(stty -g)
+if [ "$before" = "$after" ]; then equal=yes; else equal=no; fi
+printf '\\nTUI_SIGNAL_CODE=%s\\n' "$code"
+printf 'TUI_SIGNAL_MS=%s\\n' "$(( (finished - started) / 1000000 ))"
+printf 'TUI_STTY_EQUAL=%s\\n' "$equal"
+printf 'TUI_SIGNAL_DONE\\n'
+exit 0
+"""
+                os.execv("/bin/bash", ["/bin/bash", "-c", script])
             os.execv(args.binary, [args.binary, "tui", "--socket", args.socket])
         except OSError as error:
             print(f"exec failed: {error}", file=sys.stderr)
@@ -79,7 +108,12 @@ def main():
         except OSError:
             pass
         output += read_until(master, b"Angara", 15)
-        if args.mode == "connected":
+        if args.mode.startswith("signal-"):
+            output += read_until(master, b"TUI_SIGNAL_DONE", 10)
+            _, status = os.waitpid(pid, 0)
+            reaped = True
+            code = os.waitstatus_to_exitcode(status)
+        elif args.mode == "connected":
             output += read_until(master, "Пользователи".encode(), 10)
             os.write(master, b"4")
             time.sleep(0.4)
@@ -108,12 +142,13 @@ def main():
             time.sleep(0.2)
         else:
             output += read_until(master, "нет связи".encode(), 10)
-        os.write(master, b"q")
-        time.sleep(0.5)
-        output += read_rest(master, 5)
-        _, status = os.waitpid(pid, 0)
-        reaped = True
-        code = os.waitstatus_to_exitcode(status)
+        if not args.mode.startswith("signal-"):
+            os.write(master, b"q")
+            time.sleep(0.5)
+            output += read_rest(master, 5)
+            _, status = os.waitpid(pid, 0)
+            reaped = True
+            code = os.waitstatus_to_exitcode(status)
     finally:
         try:
             os.close(master)
@@ -124,6 +159,23 @@ def main():
             os.waitpid(pid, 0)
 
     text = output.decode("utf-8", "replace")
+    if args.mode.startswith("signal-"):
+        expected = {"signal-term": 143, "signal-hup": 129, "signal-quit": 131}[args.mode]
+        if f"TUI_SIGNAL_CODE={expected}" not in text:
+            print(f"unexpected TUI signal exit: {text[-4000:]!r}", file=sys.stderr)
+            return 8
+        if "TUI_STTY_EQUAL=yes" not in text:
+            print(f"terminal was not restored: {text[-4000:]!r}", file=sys.stderr)
+            return 9
+        match = re.search(r"TUI_SIGNAL_MS=(\d+)", text)
+        if match is None or int(match.group(1)) > 2000:
+            print(f"TUI did not exit within 2 s: {text[-4000:]!r}", file=sys.stderr)
+            return 10
+        print(f"TUI_SIGNAL_CODE={expected}")
+        print("TUI_STTY_EQUAL=yes")
+        print("TUI_SIGNAL_DONE")
+        print("TUI_PTY_OK")
+        return 0
     if code != 0:
         print(f"tui exited {code}: {text[-4000:]!r}", file=sys.stderr)
         return 3
