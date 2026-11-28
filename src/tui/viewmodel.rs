@@ -13,6 +13,13 @@ use crate::control_protocol::{
     UserStatus, UsersPage, WriteOutcome,
 };
 
+/// Ordinary form field limit in bytes.
+const FIELD_BYTES: usize = 512;
+/// Secret fields use the same password bound as the server.
+const SECRET_FIELD_BYTES: usize = crate::auth::MAX_PASSWORD_BYTES;
+/// One allocation covers the maximum password plus a final four-byte character.
+const SECRET_FIELD_CAPACITY: usize = SECRET_FIELD_BYTES + 4;
+
 /// Top-level screens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Screen {
@@ -127,9 +134,17 @@ impl Form {
     }
 
     fn field(mut self, label: &'static str, value: impl Into<String>, secret: bool) -> Self {
+        let value = value.into();
+        let value = if secret {
+            let mut buffer = String::with_capacity(SECRET_FIELD_CAPACITY);
+            buffer.push_str(&value);
+            buffer
+        } else {
+            value
+        };
         self.fields.push(Field {
             label,
-            value: Zeroizing::new(value.into()),
+            value: Zeroizing::new(value),
             secret,
         });
         self
@@ -156,11 +171,16 @@ impl Form {
     }
 
     pub fn push(&mut self, character: char) {
-        if let Some(field) = self.fields.get_mut(self.focus)
-            && field.value.len() < 512
-        {
-            field.value.push(character);
-            self.error = None;
+        if let Some(field) = self.fields.get_mut(self.focus) {
+            let limit = if field.secret {
+                SECRET_FIELD_BYTES
+            } else {
+                FIELD_BYTES
+            };
+            if field.value.len() + character.len_utf8() <= limit {
+                field.value.push(character);
+                self.error = None;
+            }
         }
     }
 
@@ -1320,6 +1340,84 @@ mod tests {
         assert!(model.form.is_some());
         assert!(model.form.as_ref().unwrap().error.is_some());
         assert!(!format!("{:?}", model.form.as_ref().unwrap().title).contains("secret"));
+    }
+
+    #[test]
+    fn secret_fields_allocate_once_and_enforce_the_byte_limit() {
+        let mut form = Form::new(FormKind::AddUser, "test")
+            .field("Логин", "", false)
+            .field("Пароль", "", true);
+        form.focus = 1;
+        let capacity = form.fields[1].value.capacity();
+        let pointer = form.fields[1].value.as_ptr();
+        assert!(
+            capacity >= SECRET_FIELD_CAPACITY,
+            "secret capacity too small"
+        );
+
+        let characters = ['a', 'é', '€', '🎉'];
+        let mut index = 0;
+        while form.fields[1].value.len() < SECRET_FIELD_BYTES {
+            let remaining = SECRET_FIELD_BYTES - form.fields[1].value.len();
+            let candidate = characters[index % characters.len()];
+            let character = if candidate.len_utf8() <= remaining {
+                candidate
+            } else {
+                'a'
+            };
+            form.push(character);
+            index += 1;
+        }
+        let mut lengths = [0_usize; 5];
+        for character in form.fields[1].value.chars() {
+            lengths[character.len_utf8()] += 1;
+        }
+        assert!(
+            lengths[1..=4].iter().all(|count| *count > 0),
+            "the field must contain 1-, 2-, 3- and 4-byte characters"
+        );
+        assert_eq!(form.fields[1].value.len(), SECRET_FIELD_BYTES);
+        assert_eq!(form.fields[1].value.capacity(), capacity);
+        assert_eq!(form.fields[1].value.as_ptr(), pointer);
+
+        form.push('x');
+        assert_eq!(form.fields[1].value.len(), SECRET_FIELD_BYTES);
+
+        // 1020 one-byte characters plus one four-byte character reach the
+        // limit exactly without reallocating.
+        let mut exact = Form::new(FormKind::AddUser, "test")
+            .field("Логин", "", false)
+            .field("Пароль", "", true);
+        exact.focus = 1;
+        let capacity = exact.fields[1].value.capacity();
+        let pointer = exact.fields[1].value.as_ptr();
+        for _ in 0..(SECRET_FIELD_BYTES - 4) {
+            exact.push('a');
+        }
+        exact.push('🎉');
+        assert_eq!(exact.fields[1].value.len(), SECRET_FIELD_BYTES);
+        exact.push('x');
+        assert_eq!(exact.fields[1].value.len(), SECRET_FIELD_BYTES);
+        assert_eq!(exact.fields[1].value.capacity(), capacity);
+        assert_eq!(exact.fields[1].value.as_ptr(), pointer);
+
+        let mut boundary = Form::new(FormKind::AddUser, "test")
+            .field("Логин", "", false)
+            .field("Пароль", "", true);
+        boundary.focus = 1;
+        let capacity = boundary.fields[1].value.capacity();
+        let pointer = boundary.fields[1].value.as_ptr();
+        for _ in 0..(SECRET_FIELD_BYTES - 1) {
+            boundary.push('a');
+        }
+        boundary.push('🎉');
+        assert_eq!(boundary.fields[1].value.len(), SECRET_FIELD_BYTES - 1);
+        boundary.push('a');
+        assert_eq!(boundary.fields[1].value.len(), SECRET_FIELD_BYTES);
+        boundary.push('b');
+        assert_eq!(boundary.fields[1].value.len(), SECRET_FIELD_BYTES);
+        assert_eq!(boundary.fields[1].value.capacity(), capacity);
+        assert_eq!(boundary.fields[1].value.as_ptr(), pointer);
     }
 
     #[test]
