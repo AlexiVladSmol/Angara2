@@ -42,9 +42,17 @@ pub fn run(socket: &std::path::Path) -> io::Result<u8> {
     let mut terminal = ratatui::init();
     let result = run_terminal(&mut terminal, socket);
     ratatui::restore();
-    result?;
     let signal = TERMINATION_SIGNAL.swap(0, Ordering::SeqCst);
-    Ok(if signal == 0 { 0 } else { (128 + signal) as u8 })
+    exit_code(signal, result)
+}
+
+fn exit_code(signal: i32, result: io::Result<()>) -> io::Result<u8> {
+    if signal != 0 {
+        Ok((128 + signal) as u8)
+    } else {
+        result?;
+        Ok(0)
+    }
 }
 
 fn install_signal_handlers() -> io::Result<()> {
@@ -90,12 +98,25 @@ async fn wait_for_signal(ready: SyncSender<io::Result<()>>) -> io::Result<()> {
     ready
         .send(Ok(()))
         .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "TUI signal receiver is gone"))?;
-    tokio::select! {
-        _ = hup.recv() => TERMINATION_SIGNAL.store(SIGNAL_HUP, Ordering::SeqCst),
-        _ = quit.recv() => TERMINATION_SIGNAL.store(SIGNAL_QUIT, Ordering::SeqCst),
-        _ = terminate.recv() => TERMINATION_SIGNAL.store(SIGNAL_TERM, Ordering::SeqCst),
-    }
-    Ok(())
+    let signal = tokio::select! {
+        _ = hup.recv() => SIGNAL_HUP,
+        _ = quit.recv() => SIGNAL_QUIT,
+        _ = terminate.recv() => SIGNAL_TERM,
+    };
+    TERMINATION_SIGNAL.store(signal, Ordering::SeqCst);
+    let second = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::select! {
+            _ = hup.recv() => SIGNAL_HUP,
+            _ = quit.recv() => SIGNAL_QUIT,
+            _ = terminate.recv() => SIGNAL_TERM,
+        }
+    })
+    .await;
+    let code = match second {
+        Ok(signal) => signal,
+        Err(_) => signal,
+    };
+    std::process::exit(128 + code)
 }
 
 use std::io::IsTerminal;
@@ -679,4 +700,19 @@ fn _protocol_types(
     _: &WriteOutcome,
     _: &ReloadOutcome,
 ) {
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signal_code_wins_over_normal_and_error_results() {
+        assert_eq!(exit_code(0, Ok(())).unwrap(), 0);
+        assert_eq!(exit_code(SIGNAL_TERM, Ok(())).unwrap(), 143);
+        let error = io::Error::other("terminal closed");
+        assert_eq!(exit_code(SIGNAL_HUP, Err(error)).unwrap(), 129);
+        let error = io::Error::other("terminal closed");
+        assert!(exit_code(0, Err(error)).is_err());
+    }
 }

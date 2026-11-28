@@ -75,7 +75,19 @@ def main():
 before=$(stty -g)
 {binary_quote} tui --socket {socket_quote} </dev/tty >/dev/tty 2>&1 &
 child=$!
-sleep 1
+raw=no
+for _ in $(seq 1 100); do
+    current=$(stty -g)
+    if [ "$current" != "$before" ]; then raw=yes; break; fi
+    sleep 0.1
+done
+if [ "$raw" != yes ]; then
+    kill "$child" 2>/dev/null || true
+    wait "$child" 2>/dev/null || true
+    printf '\\nTUI_RAW=no\\nTUI_SIGNAL_DONE\\n'
+    exit 0
+fi
+printf '\\nTUI_RAW=yes\\n'
 started=$(date +%s%N)
 kill -{signal_name} "$child"
 wait "$child"
@@ -83,7 +95,7 @@ code=$?
 finished=$(date +%s%N)
 after=$(stty -g)
 if [ "$before" = "$after" ]; then equal=yes; else equal=no; fi
-printf '\\nTUI_SIGNAL_CODE=%s\\n' "$code"
+printf 'TUI_SIGNAL_CODE=%s\\n' "$code"
 printf 'TUI_SIGNAL_MS=%s\\n' "$(( (finished - started) / 1000000 ))"
 printf 'TUI_STTY_EQUAL=%s\\n' "$equal"
 printf 'TUI_SIGNAL_DONE\\n'
@@ -160,6 +172,9 @@ exit 0
 
     text = output.decode("utf-8", "replace")
     if args.mode.startswith("signal-"):
+        if "TUI_RAW=yes" not in text:
+            print(f"TUI did not enter raw mode: {text[-4000:]!r}", file=sys.stderr)
+            return 11
         expected = {"signal-term": 143, "signal-hup": 129, "signal-quit": 131}[args.mode]
         if f"TUI_SIGNAL_CODE={expected}" not in text:
             print(f"unexpected TUI signal exit: {text[-4000:]!r}", file=sys.stderr)
