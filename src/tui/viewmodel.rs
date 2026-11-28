@@ -1356,21 +1356,50 @@ mod tests {
         );
 
         let characters = ['a', 'é', '€', '🎉'];
+        let mut index = 0;
         while form.fields[1].value.len() < SECRET_FIELD_BYTES {
             let remaining = SECRET_FIELD_BYTES - form.fields[1].value.len();
-            let character = characters
-                .iter()
-                .copied()
-                .find(|character| character.len_utf8() <= remaining)
-                .expect("a one-byte character always fits");
+            let candidate = characters[index % characters.len()];
+            let character = if candidate.len_utf8() <= remaining {
+                candidate
+            } else {
+                'a'
+            };
             form.push(character);
+            index += 1;
         }
+        let mut lengths = [0_usize; 5];
+        for character in form.fields[1].value.chars() {
+            lengths[character.len_utf8()] += 1;
+        }
+        assert!(
+            lengths[1..=4].iter().all(|count| *count > 0),
+            "the field must contain 1-, 2-, 3- and 4-byte characters"
+        );
         assert_eq!(form.fields[1].value.len(), SECRET_FIELD_BYTES);
         assert_eq!(form.fields[1].value.capacity(), capacity);
         assert_eq!(form.fields[1].value.as_ptr(), pointer);
 
         form.push('x');
         assert_eq!(form.fields[1].value.len(), SECRET_FIELD_BYTES);
+
+        // 1020 one-byte characters plus one four-byte character reach the
+        // limit exactly without reallocating.
+        let mut exact = Form::new(FormKind::AddUser, "test")
+            .field("Логин", "", false)
+            .field("Пароль", "", true);
+        exact.focus = 1;
+        let capacity = exact.fields[1].value.capacity();
+        let pointer = exact.fields[1].value.as_ptr();
+        for _ in 0..(SECRET_FIELD_BYTES - 4) {
+            exact.push('a');
+        }
+        exact.push('🎉');
+        assert_eq!(exact.fields[1].value.len(), SECRET_FIELD_BYTES);
+        exact.push('x');
+        assert_eq!(exact.fields[1].value.len(), SECRET_FIELD_BYTES);
+        assert_eq!(exact.fields[1].value.capacity(), capacity);
+        assert_eq!(exact.fields[1].value.as_ptr(), pointer);
 
         let mut boundary = Form::new(FormKind::AddUser, "test")
             .field("Логин", "", false)
