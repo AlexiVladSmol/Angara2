@@ -53,6 +53,49 @@ async fn http_status(
         .status
 }
 
+async fn connect_tunnel(
+    proxy: std::net::SocketAddr,
+    authority: &str,
+    user: &str,
+) -> (RawClient, u16) {
+    let mut client = RawClient::connect(proxy).await.expect("proxy client");
+    let request = format!(
+        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Authorization: {}\r\n\r\n",
+        m05::authorization(user, "secret")
+    );
+    client.send(request.as_bytes()).await.expect("send CONNECT");
+    let status = client.read_head().await.expect("CONNECT response").status;
+    (client, status)
+}
+
+async fn connect_status(proxy: std::net::SocketAddr, authority: &str, user: &str) -> u16 {
+    connect_tunnel(proxy, authority, user).await.1
+}
+
+async fn connect_echo_status(proxy: std::net::SocketAddr, authority: &str, user: &str) -> u16 {
+    let (mut client, status) = connect_tunnel(proxy, authority, user).await;
+    if status == 200 {
+        client.send(b"acl03").await.expect("send tunnel bytes");
+        assert_eq!(
+            client.read_exact_bytes(5).await.expect("read tunnel bytes"),
+            b"acl03"
+        );
+    }
+    status
+}
+
+async fn apply_access(socket: &std::path::Path, change: serde_json::Value) {
+    let config = m11::ok(socket, "config", json!({})).await;
+    let version = config["disk_config_version"].as_str().unwrap().to_owned();
+    let applied = m11::ok(
+        socket,
+        "access.apply",
+        json!({"expected_version": version, "change": change}),
+    )
+    .await;
+    assert_eq!(applied["state"], "applied", "access.apply: {applied}");
+}
+
 #[tokio::test]
 async fn m11_api01_two_clients_share_a_generation_and_follow_events() {
     let dir = common::TempDir::new("m11-api");
@@ -538,6 +581,138 @@ async fn m11_acl02_first_match_is_visible_to_real_requests() {
         http_status(proxy, origin.address, "alice", "secret").await,
         200
     );
+    writer.shutdown().await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn m11_acl03_connect_first_match_follows_rule_edits() {
+    use common::m04;
+    use std::sync::atomic::Ordering;
+
+    let dir = common::TempDir::new("m11-acl-connect");
+    let echo = m04::spawn_echo_origin(None).await.expect("echo origin");
+    let echo_port = echo.address.port();
+    let other_port = if echo_port == u16::MAX {
+        1
+    } else {
+        echo_port + 1
+    };
+    let mut auth = m05::AuthConfig::default();
+    auth.connect_allowed_ports = echo_port.to_string();
+    let config_path = auth.write(&dir);
+    let text = std::fs::read_to_string(&config_path).unwrap();
+    m05::write_secure(&config_path, &format!("# retained comment\n{text}"));
+    let before = std::fs::read_to_string(&config_path).unwrap();
+    m05::write_users(
+        &dir,
+        &[
+            ("alice", &m05::hash("secret"), false),
+            ("bob", &m05::hash("secret"), false),
+        ],
+    );
+    let read_socket = dir.path().join("read.sock");
+    let socket = dir.path().join("control.sock");
+    let server = m11::start_proxy(&config_path, &read_socket).await;
+    let mut options = WriterOptions::new(config_path.clone());
+    options.read_socket = read_socket;
+    options.socket_path = socket.clone();
+    options.admin_group = "definitely-missing-angara-admin".to_owned();
+    options.test_allow_uid = Some(m11::effective_uid());
+    let writer = ControlWriter::start(options).await.expect("writer");
+    let proxy = server.addresses()[0].1;
+    let authority = echo.address.to_string();
+
+    // 1. Only the base allow rule is present: a fresh CONNECT dials and echoes.
+    let accepts = echo.accepts.load(Ordering::SeqCst);
+    assert_eq!(connect_echo_status(proxy, &authority, "alice").await, 200);
+    assert_eq!(echo.accepts.load(Ordering::SeqCst), accepts + 1);
+
+    // 2. deny-connect is first: 403 and no dial to the origin.
+    apply_access(
+        &socket,
+        json!({
+            "kind": "rule_create",
+            "index": 0,
+            "rule": {"id": "deny-connect", "action": "deny", "methods": ["CONNECT"]}
+        }),
+    )
+    .await;
+    let accepts = echo.accepts.load(Ordering::SeqCst);
+    assert_eq!(connect_status(proxy, &authority, "alice").await, 403);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(echo.accepts.load(Ordering::SeqCst), accepts);
+
+    // 3. allow-alice-port is first and matches both selectors: alice dials,
+    // bob still falls through to deny-connect without a dial.
+    apply_access(
+        &socket,
+        json!({
+            "kind": "rule_create",
+            "index": 0,
+            "rule": {
+                "id": "allow-alice-port",
+                "action": "allow",
+                "users": ["alice"],
+                "ports": [echo_port]
+            }
+        }),
+    )
+    .await;
+    let rules = m11::ok(&socket, "access", json!({"section": "rules", "limit": 100})).await;
+    assert_eq!(rules["rules"][0]["id"], "allow-alice-port");
+    assert_eq!(rules["rules"][1]["id"], "deny-connect");
+    let accepts = echo.accepts.load(Ordering::SeqCst);
+    assert_eq!(connect_echo_status(proxy, &authority, "alice").await, 200);
+    assert_eq!(connect_status(proxy, &authority, "bob").await, 403);
+    assert_eq!(echo.accepts.load(Ordering::SeqCst), accepts + 1);
+
+    // 4. Move deny-connect before allow-alice-port: alice is denied again.
+    apply_access(&socket, json!({"kind": "rule_move", "from": 0, "to": 1})).await;
+    let rules = m11::ok(&socket, "access", json!({"section": "rules", "limit": 100})).await;
+    assert_eq!(rules["rules"][0]["id"], "deny-connect");
+    assert_eq!(rules["rules"][1]["id"], "allow-alice-port");
+    let accepts = echo.accepts.load(Ordering::SeqCst);
+    assert_eq!(connect_status(proxy, &authority, "alice").await, 403);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(echo.accepts.load(Ordering::SeqCst), accepts);
+
+    // 5. Replace deny-connect with the same rule for another port: it no
+    // longer matches and allow-alice-port becomes the first match.
+    apply_access(
+        &socket,
+        json!({
+            "kind": "rule_update",
+            "index": 0,
+            "rule": {
+                "id": "deny-connect",
+                "action": "deny",
+                "methods": ["CONNECT"],
+                "ports": [other_port]
+            }
+        }),
+    )
+    .await;
+    let accepts = echo.accepts.load(Ordering::SeqCst);
+    assert_eq!(connect_echo_status(proxy, &authority, "alice").await, 200);
+    assert_eq!(echo.accepts.load(Ordering::SeqCst), accepts + 1);
+
+    // 6. Delete both test rules: the base allow rule remains and the document
+    // matches the original, including the retained comment.
+    apply_access(&socket, json!({"kind": "rule_delete", "index": 0})).await;
+    apply_access(&socket, json!({"kind": "rule_delete", "index": 0})).await;
+    let rules = m11::ok(&socket, "access", json!({"section": "rules", "limit": 100})).await;
+    assert_eq!(rules["total"], 1);
+    assert_eq!(rules["rules"][0]["id"], "allow");
+    let accepts = echo.accepts.load(Ordering::SeqCst);
+    assert_eq!(connect_echo_status(proxy, &authority, "alice").await, 200);
+    assert_eq!(echo.accepts.load(Ordering::SeqCst), accepts + 1);
+    let after = std::fs::read_to_string(&config_path).unwrap();
+    assert_eq!(
+        after, before,
+        "configuration outside the edited rules changed"
+    );
+
     writer.shutdown().await;
     server.shutdown().await;
 }

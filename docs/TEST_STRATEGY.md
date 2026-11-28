@@ -246,7 +246,7 @@ cargo clippy --locked --all-targets -- -D warnings
 | A04 | `m11_write01`, `m11_expiry01`: временная/бессрочная, снятие, v1/v2 | Две сессии и отображение часового пояса |
 | A05 | `m11_expiry01`: до/граница/после и рестарт | Реальный systemd и часы стенда |
 | A06 | `m11_conflict01`, `m11_external01` | Сравнение черновика с актуальной версией |
-| A07 | `m11_acl01`, `m11_acl02`: create/move/delete, first-match | Комментарии, соседние секции, CONNECT |
+| A07 | `m11_acl01`, `m11_acl02`, `m11_acl03`: create/move/delete, first-match | Комментарии, соседние секции |
 | A08 | `m11_restart01`: restart-required, прежнее поколение | Отказ reload после сохранения на стенде |
 | A09 | `m11_conflict01`, `m11_external01`; отказ до/после rename — unit `control_files` | Обрыв связи/рестарт writer, права |
 | A10 | `m11_auth01`: read-only peer не пишет; ответы/события без пароля/PHC | Проверка `nobody`, прав файлов и unit |
