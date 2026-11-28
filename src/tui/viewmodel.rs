@@ -13,6 +13,13 @@ use crate::control_protocol::{
     UserStatus, UsersPage, WriteOutcome,
 };
 
+/// Ordinary form field limit in bytes.
+const FIELD_BYTES: usize = 512;
+/// Secret fields use the same password bound as the server.
+const SECRET_FIELD_BYTES: usize = crate::auth::MAX_PASSWORD_BYTES;
+/// One allocation covers the maximum password plus a final four-byte character.
+const SECRET_FIELD_CAPACITY: usize = SECRET_FIELD_BYTES + 4;
+
 /// Top-level screens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Screen {
@@ -127,9 +134,17 @@ impl Form {
     }
 
     fn field(mut self, label: &'static str, value: impl Into<String>, secret: bool) -> Self {
+        let value = value.into();
+        let value = if secret {
+            let mut buffer = String::with_capacity(SECRET_FIELD_CAPACITY);
+            buffer.push_str(&value);
+            buffer
+        } else {
+            value
+        };
         self.fields.push(Field {
             label,
-            value: Zeroizing::new(value.into()),
+            value: Zeroizing::new(value),
             secret,
         });
         self
@@ -156,11 +171,16 @@ impl Form {
     }
 
     pub fn push(&mut self, character: char) {
-        if let Some(field) = self.fields.get_mut(self.focus)
-            && field.value.len() < 512
-        {
-            field.value.push(character);
-            self.error = None;
+        if let Some(field) = self.fields.get_mut(self.focus) {
+            let limit = if field.secret {
+                SECRET_FIELD_BYTES
+            } else {
+                FIELD_BYTES
+            };
+            if field.value.len() + character.len_utf8() <= limit {
+                field.value.push(character);
+                self.error = None;
+            }
         }
     }
 
@@ -1320,6 +1340,55 @@ mod tests {
         assert!(model.form.is_some());
         assert!(model.form.as_ref().unwrap().error.is_some());
         assert!(!format!("{:?}", model.form.as_ref().unwrap().title).contains("secret"));
+    }
+
+    #[test]
+    fn secret_fields_allocate_once_and_enforce_the_byte_limit() {
+        let mut form = Form::new(FormKind::AddUser, "test")
+            .field("Логин", "", false)
+            .field("Пароль", "", true);
+        form.focus = 1;
+        let capacity = form.fields[1].value.capacity();
+        let pointer = form.fields[1].value.as_ptr();
+        assert!(
+            capacity >= SECRET_FIELD_CAPACITY,
+            "secret capacity too small"
+        );
+
+        let characters = ['a', 'é', '€', '🎉'];
+        while form.fields[1].value.len() < SECRET_FIELD_BYTES {
+            let remaining = SECRET_FIELD_BYTES - form.fields[1].value.len();
+            let character = characters
+                .iter()
+                .copied()
+                .find(|character| character.len_utf8() <= remaining)
+                .expect("a one-byte character always fits");
+            form.push(character);
+        }
+        assert_eq!(form.fields[1].value.len(), SECRET_FIELD_BYTES);
+        assert_eq!(form.fields[1].value.capacity(), capacity);
+        assert_eq!(form.fields[1].value.as_ptr(), pointer);
+
+        form.push('x');
+        assert_eq!(form.fields[1].value.len(), SECRET_FIELD_BYTES);
+
+        let mut boundary = Form::new(FormKind::AddUser, "test")
+            .field("Логин", "", false)
+            .field("Пароль", "", true);
+        boundary.focus = 1;
+        let capacity = boundary.fields[1].value.capacity();
+        let pointer = boundary.fields[1].value.as_ptr();
+        for _ in 0..(SECRET_FIELD_BYTES - 1) {
+            boundary.push('a');
+        }
+        boundary.push('🎉');
+        assert_eq!(boundary.fields[1].value.len(), SECRET_FIELD_BYTES - 1);
+        boundary.push('a');
+        assert_eq!(boundary.fields[1].value.len(), SECRET_FIELD_BYTES);
+        boundary.push('b');
+        assert_eq!(boundary.fields[1].value.len(), SECRET_FIELD_BYTES);
+        assert_eq!(boundary.fields[1].value.capacity(), capacity);
+        assert_eq!(boundary.fields[1].value.as_ptr(), pointer);
     }
 
     #[test]

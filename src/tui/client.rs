@@ -24,6 +24,26 @@ use crate::control_protocol::{
 
 const COMMAND_QUEUE: usize = 8;
 const UPDATE_QUEUE: usize = 64;
+/// JSON structure, field names and integer bounds around a password request.
+const PASSWORD_REQUEST_OVERHEAD: usize = 256;
+/// Worst case for one escaped input byte: `\u00XX`.
+const PASSWORD_ESCAPE_BYTES: usize = 6;
+
+/// Borrowed request for the two operations that carry a password.
+///
+/// The password fields never enter `serde_json::Value`; `serde_json` writes
+/// this structure directly into the caller's preallocated zeroizing buffer.
+#[derive(serde::Serialize)]
+struct PasswordRequest<'a> {
+    v: u32,
+    id: u64,
+    op: &'a str,
+    username: &'a str,
+    password: &'a str,
+    password_confirm: &'a str,
+    operation_id: &'a str,
+    expected_version: &'a str,
+}
 
 /// One operator command.
 pub enum Command {
@@ -320,36 +340,38 @@ fn execute(socket: &std::path::Path, command: Command) -> Update {
             password_confirm,
             operation_id,
             expected_version,
-        } => write_request(
-            socket,
-            "user.add",
-            json!({
-                "username": username,
-                "password": password.as_str(),
-                "password_confirm": password_confirm.as_str(),
-                "operation_id": operation_id,
-                "expected_version": expected_version,
-            }),
-            Duration::from_secs(70),
-        ),
+        } => {
+            let request = PasswordRequest {
+                v: API_VERSION,
+                id: next_request_id(),
+                op: "user.add",
+                username: &username,
+                password: password.as_str(),
+                password_confirm: password_confirm.as_str(),
+                operation_id: &operation_id,
+                expected_version: &expected_version,
+            };
+            password_write_request(socket, &request, Duration::from_secs(70))
+        }
         Command::UserPassword {
             username,
             password,
             password_confirm,
             operation_id,
             expected_version,
-        } => write_request(
-            socket,
-            "user.password",
-            json!({
-                "username": username,
-                "password": password.as_str(),
-                "password_confirm": password_confirm.as_str(),
-                "operation_id": operation_id,
-                "expected_version": expected_version,
-            }),
-            Duration::from_secs(70),
-        ),
+        } => {
+            let request = PasswordRequest {
+                v: API_VERSION,
+                id: next_request_id(),
+                op: "user.password",
+                username: &username,
+                password: password.as_str(),
+                password_confirm: password_confirm.as_str(),
+                operation_id: &operation_id,
+                expected_version: &expected_version,
+            };
+            password_write_request(socket, &request, Duration::from_secs(70))
+        }
         Command::BlockSet {
             username,
             permanent,
@@ -419,7 +441,21 @@ fn execute(socket: &std::path::Path, command: Command) -> Update {
 }
 
 fn write_request(socket: &std::path::Path, op: &str, args: Value, timeout: Duration) -> Update {
-    match request(socket, op, args, timeout) {
+    write_response(request(socket, op, args, timeout))
+}
+
+fn password_write_request(
+    socket: &std::path::Path,
+    request: &PasswordRequest<'_>,
+    timeout: Duration,
+) -> Update {
+    let result =
+        password_request_line(request).and_then(|line| send_line(socket, line.as_slice(), timeout));
+    write_response(result)
+}
+
+fn write_response(result: Result<Value, ApiError>) -> Update {
+    match result {
         Ok(value) => decode_value::<WriteOutcome>(value)
             .map(Update::Write)
             .unwrap_or_else(protocol_error),
@@ -456,20 +492,29 @@ fn protocol_error() -> Update {
     })
 }
 
+fn next_request_id() -> u64 {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 fn request(
     socket: &std::path::Path,
     op: &str,
     args: Value,
     timeout: Duration,
 ) -> Result<Value, ApiError> {
-    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let id = next_request_id();
     let mut request = json!({"v": API_VERSION, "id": id, "op": op});
     if let (Some(object), Value::Object(args)) = (request.as_object_mut(), args) {
         for (key, value) in args {
             object.insert(key, value);
         }
     }
+    let line = serde_json::to_string(&request).map_err(|_| unavailable())?;
+    send_line(socket, line.as_bytes(), timeout)
+}
+
+fn send_line(socket: &std::path::Path, line: &[u8], timeout: Duration) -> Result<Value, ApiError> {
     let mut stream = UnixStream::connect(socket).map_err(|_| ApiError {
         code: crate::control_protocol::ErrorCode::Unavailable,
         message: "нет связи с angara control.sock".to_owned(),
@@ -484,9 +529,8 @@ fn request(
     stream
         .set_write_timeout(Some(timeout))
         .map_err(|_| unavailable())?;
-    let line = serde_json::to_string(&request).map_err(|_| unavailable())?;
     stream
-        .write_all(line.as_bytes())
+        .write_all(line)
         .and_then(|()| stream.write_all(b"\n"))
         .map_err(|_| unavailable())?;
     let mut reader = BufReader::new(stream);
@@ -508,6 +552,31 @@ fn request(
     } else {
         Err(response.error.unwrap_or_else(unavailable))
     }
+}
+
+fn password_request_capacity(request: &PasswordRequest<'_>) -> usize {
+    PASSWORD_REQUEST_OVERHEAD
+        + PASSWORD_ESCAPE_BYTES
+            * (request.op.len()
+                + request.username.len()
+                + request.password.len()
+                + request.password_confirm.len()
+                + request.operation_id.len()
+                + request.expected_version.len())
+}
+
+fn encode_password_request(
+    buffer: &mut Zeroizing<Vec<u8>>,
+    request: &PasswordRequest<'_>,
+) -> Result<(), ApiError> {
+    serde_json::to_writer(&mut **buffer, request).map_err(|_| unavailable())
+}
+
+fn password_request_line(request: &PasswordRequest<'_>) -> Result<Zeroizing<Vec<u8>>, ApiError> {
+    let capacity = password_request_capacity(request);
+    let mut buffer = Zeroizing::new(Vec::with_capacity(capacity));
+    encode_password_request(&mut buffer, request)?;
+    Ok(buffer)
 }
 
 fn unavailable() -> ApiError {
@@ -644,6 +713,56 @@ fn connect_with_retry(socket: &std::path::Path, stopped: &AtomicBool) -> Option<
                 return Some(stream);
             }
             Err(_) => std::thread::sleep(Duration::from_secs(1)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn password_requests_are_serialized_without_value_or_reallocation() {
+        let password = "p\"ass\\word\u{1}🎉";
+        for op in ["user.add", "user.password"] {
+            let request = PasswordRequest {
+                v: API_VERSION,
+                id: 7,
+                op,
+                username: "alice",
+                password,
+                password_confirm: password,
+                operation_id: "operation-7",
+                expected_version: "sha256:00",
+            };
+            let capacity = password_request_capacity(&request);
+            let mut buffer = Zeroizing::new(Vec::with_capacity(capacity));
+            let capacity_before = buffer.capacity();
+            let pointer = buffer.as_ptr();
+            encode_password_request(&mut buffer, &request).expect("encode password request");
+            assert_eq!(
+                buffer.capacity(),
+                capacity_before,
+                "password buffer reallocated for {op}"
+            );
+            assert_eq!(buffer.as_ptr(), pointer, "password buffer moved for {op}");
+            let parsed: Value =
+                serde_json::from_slice(buffer.as_slice()).expect("parse password request");
+            let expected = json!({
+                "v": API_VERSION,
+                "id": 7,
+                "op": op,
+                "username": "alice",
+                "password": password,
+                "password_confirm": password,
+                "operation_id": "operation-7",
+                "expected_version": "sha256:00",
+            });
+            assert!(
+                parsed == expected,
+                "password request round-trip mismatch for {op}"
+            );
         }
     }
 }
