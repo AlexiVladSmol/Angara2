@@ -14,7 +14,6 @@ use crate::control_protocol::{API_VERSION, ApiError, ErrorCode, EventEnvelope, R
 
 const READ_TIMEOUT: Duration = Duration::from_secs(6);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
-const SUBSCRIPTION_READ_TIMEOUT: Duration = Duration::from_secs(3600);
 const MAX_LINE_BYTES: usize = 64 * 1024;
 
 /// A bounded, request-per-connection writer client.
@@ -36,7 +35,7 @@ pub struct Subscription {
 impl Subscription {
     /// Reads the next event envelope, or `None` when the writer closed.
     pub async fn next(&mut self) -> Result<Option<EventEnvelope>, ApiError> {
-        let Some(line) = read_line(&mut self.reader, SUBSCRIPTION_READ_TIMEOUT).await? else {
+        let Some(line) = read_line(&mut self.reader, None).await? else {
             return Ok(None);
         };
         let envelope: EventEnvelope = serde_json::from_slice(&line)
@@ -118,7 +117,7 @@ impl ControlClient {
             .await
             .map_err(|_| ApiError::new(ErrorCode::Unavailable, "writer write failed"))?;
         let mut reader = BufReader::new(stream);
-        let Some(response) = read_line(&mut reader, READ_TIMEOUT).await? else {
+        let Some(response) = read_line(&mut reader, Some(READ_TIMEOUT)).await? else {
             return Err(ApiError::new(
                 ErrorCode::Unavailable,
                 "writer closed the subscription",
@@ -166,7 +165,7 @@ impl ControlClient {
             .await
             .map_err(|_| ApiError::new(ErrorCode::Unavailable, "writer write failed"))?;
         let mut reader = BufReader::new(stream);
-        let Some(response) = read_line(&mut reader, READ_TIMEOUT).await? else {
+        let Some(response) = read_line(&mut reader, Some(READ_TIMEOUT)).await? else {
             return Err(ApiError::new(
                 ErrorCode::Unavailable,
                 "writer closed the connection",
@@ -192,10 +191,10 @@ impl ControlClient {
 
 async fn read_line(
     reader: &mut BufReader<UnixStream>,
-    timeout: Duration,
+    timeout: Option<Duration>,
 ) -> Result<Option<Vec<u8>>, ApiError> {
     let mut line = Vec::with_capacity(1024);
-    let result = tokio::time::timeout(timeout, async {
+    let read = async {
         loop {
             let (length, complete) = {
                 let available = reader
@@ -221,9 +220,13 @@ async fn read_line(
                 return Ok(Some(()));
             }
         }
-    })
-    .await
-    .map_err(|_| ApiError::new(ErrorCode::Timeout, "writer response timeout"))??;
+    };
+    let result = match timeout {
+        Some(timeout) => tokio::time::timeout(timeout, read)
+            .await
+            .map_err(|_| ApiError::new(ErrorCode::Timeout, "writer response timeout"))??,
+        None => read.await?,
+    };
     if result.is_none() {
         return if line.is_empty() {
             Ok(None)

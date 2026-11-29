@@ -219,6 +219,13 @@ check_login_and_rotation() {
     assert_eq "$status" "200" "web reads the real writer status"
     grep -q '"generation"' "$TMP/status.json" \
         || fail "web status has no writer generation"
+    for _ in $(seq 1 100); do
+        curl_web -b "$jar" -o "$TMP/overview.html" https://127.0.0.1:7029/overview
+        grep -q 'Writer</dt><dd>подключён' "$TMP/overview.html" && break
+        sleep 0.1
+    done
+    grep -q 'Writer</dt><dd>подключён' "$TMP/overview.html" \
+        || fail "web overview is not connected to the real writer subscription"
     status=$(curl_web -b "$jar" -o "$TMP/snapshot.json" -w '%{http_code}' \
         https://127.0.0.1:7029/api/snapshot)
     assert_eq "$status" "200" "web reads the real snapshot"

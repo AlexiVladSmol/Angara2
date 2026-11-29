@@ -93,6 +93,22 @@ impl EventHub {
         self.latest.load(Ordering::Acquire)
     }
 
+    /// Cursor for replaying the newest `limit` retained events. An empty ring
+    /// starts at the latest cursor so the client does not receive a spurious
+    /// resync before the first event.
+    pub fn replay_cursor(&self, limit: usize) -> u64 {
+        let latest = self.latest();
+        let Ok(ring) = self.ring.lock() else {
+            return latest;
+        };
+        let Some(oldest) = ring.front().map(|event| event.cursor) else {
+            return latest;
+        };
+        latest
+            .saturating_sub(limit as u64)
+            .max(oldest.saturating_sub(1))
+    }
+
     /// Publishes one event to the ring and live subscribers.
     pub fn publish(&self, event: Event) {
         let cursor = event.cursor;
@@ -284,11 +300,13 @@ mod tests {
     fn ring_resync_and_instance_change_are_bounded() {
         let hub = EventHub::new(2);
         let mut receiver = hub.subscribe();
-        hub.install_snapshot(json!({"event_cursor": 4, "instance_id": "a"}));
+        assert!(!hub.install_snapshot(json!({"event_cursor": 4, "instance_id": "a"})));
+        assert_eq!(hub.replay_cursor(32), 4);
         for cursor in 5..=6 {
             hub.publish(event(cursor));
         }
         assert!(matches!(receiver.try_recv(), Ok(HubMessage::Event(_))));
+        assert_eq!(hub.replay_cursor(32), 4);
         assert!(hub.events_since(6).expect("live cursor").is_empty());
         assert_eq!(hub.events_since(5).expect("one event").len(), 1);
         assert_eq!(hub.events_since(1).unwrap_err(), 6);

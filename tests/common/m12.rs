@@ -469,6 +469,25 @@ pub async fn tls_client(
         .expect("TLS client")
 }
 
+pub async fn tls_client_with_buffer(
+    address: SocketAddr,
+    ca: &Path,
+    buffer: u32,
+) -> RawClient<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
+    let socket = tokio::net::TcpSocket::new_v4().expect("TCP socket");
+    socket.set_recv_buffer_size(buffer).expect("receive buffer");
+    let stream = socket.connect(address).await.expect("TCP connect");
+    let connector = tokio_rustls::TlsConnector::from(m06::client_config(ca));
+    let name = rustls::pki_types::ServerName::try_from("localhost")
+        .expect("server name")
+        .to_owned();
+    let tls = connector
+        .connect(name, stream)
+        .await
+        .expect("TLS handshake");
+    RawClient::from_stream(tls)
+}
+
 pub fn request_bytes(
     method: &str,
     path: &str,

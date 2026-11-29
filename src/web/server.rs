@@ -61,34 +61,90 @@ button{padding:.6rem 1rem;margin-top:.6rem}.login{max-width:42rem;margin:8vh aut
 a{color:#8cc8ff}.notice,.stale{color:#ffcc80}.ok{color:#8ee6a8}
 table{border-collapse:collapse;width:100%;margin:.5rem 0 1rem}th,td{text-align:left;border-bottom:1px solid #26313c;padding:.4rem;vertical-align:top}
 dt{font-weight:600;margin-top:.4rem}dd{margin:0 0 .4rem 1rem}ol#events{padding-left:1.2rem}
+tbody tr.selected{background:#26313c}
 "#;
 const APP_JS: &str = r#"(() => {
-  const list = document.getElementById("events");
-  if (!list) return;
-  const cursor = list.dataset.cursor || "";
-  const source = new EventSource(cursor ? "/api/events?cursor=" + encodeURIComponent(cursor) : "/api/events");
-  const add = (text) => {
-    const item = document.createElement("li");
-    item.textContent = text;
-    list.prepend(item);
-    while (list.children.length > 200) list.lastElementChild.remove();
+  const screen = document.body.dataset.screen || "";
+  const freshness = document.getElementById("freshness");
+  const showStale = (text) => {
+    if (!freshness) return;
+    freshness.textContent = text;
+    freshness.hidden = false;
   };
-  source.addEventListener("event", (event) => {
-    try {
-      const data = JSON.parse(event.data);
-      const parts = [String(data.cursor), data.kind, data.at, "поколение " + data.generation];
-      if (data.username) parts.push("пользователь " + data.username);
-      if (data.detail) parts.push(data.detail);
-      add(parts.join(" · "));
-      list.dataset.cursor = String(data.cursor);
-    } catch (_) {}
-  });
-  source.addEventListener("resync", (event) => {
-    try {
-      const data = JSON.parse(event.data);
-      add("Требуется сверка: " + data.reason);
-    } catch (_) {}
-  });
+  const reloadSoon = () => {
+    window.clearTimeout(window.__angaraReload);
+    window.__angaraReload = window.setTimeout(() => window.location.reload(), 300);
+  };
+
+  const initialCursor = document.body.dataset.cursor || "";
+  const streamPath = initialCursor
+    ? "/api/events?cursor=" + encodeURIComponent(initialCursor)
+    : "/api/events";
+  const list = document.getElementById("events");
+  if (screen === "events" && list) {
+    const source = new EventSource(streamPath);
+    const add = (text) => {
+      const item = document.createElement("li");
+      item.textContent = text;
+      list.prepend(item);
+      while (list.children.length > 200) list.lastElementChild.remove();
+    };
+    source.addEventListener("event", (event) => {
+      try {
+        const data = JSON.parse(event.data);
+        const parts = [String(data.cursor), data.kind, data.at, "поколение " + data.generation];
+        if (data.username) parts.push("пользователь " + data.username);
+        if (data.detail) parts.push(data.detail);
+        add(parts.join(" · "));
+        list.dataset.cursor = String(data.cursor);
+      } catch (_) {}
+    });
+    source.addEventListener("resync", (event) => {
+      try {
+        const data = JSON.parse(event.data);
+        showStale("Данные устарели: " + data.reason + ". Экран перечитывает снимок.");
+      } catch (_) {
+        showStale("Данные устарели: требуется сверка.");
+      }
+      reloadSoon();
+    });
+  } else if (screen) {
+    // Monitoring pages refresh their server-rendered snapshot/pages after a
+    // writer event. While waiting for the refreshed data, show the stale mark.
+    const source = new EventSource(streamPath);
+    source.addEventListener("event", () => {
+      showStale("Данные устарели: получено событие, экран обновляется.");
+      reloadSoon();
+    });
+    source.addEventListener("resync", () => {
+      showStale("Данные устарели: требуется сверка, экран обновляется.");
+      reloadSoon();
+    });
+  }
+
+  const table = document.getElementById("connections");
+  if (table) {
+    const rows = Array.from(table.querySelectorAll("tbody tr[data-connection-id]"));
+    let selected = window.sessionStorage.getItem("angara-connection");
+    const select = (id) => {
+      selected = id;
+      window.sessionStorage.setItem("angara-connection", id);
+      rows.forEach((row) => row.classList.toggle("selected", row.dataset.connectionId === id));
+    };
+    rows.forEach((row) => {
+      row.tabIndex = 0;
+      row.addEventListener("click", () => select(row.dataset.connectionId));
+      row.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") select(row.dataset.connectionId);
+      });
+      if (row.dataset.connectionId === selected) row.classList.add("selected");
+    });
+    const note = document.getElementById("connection-state");
+    if (selected && !rows.some((row) => row.dataset.connectionId === selected) && note) {
+      note.textContent = "Выбранное соединение завершилось.";
+      note.hidden = false;
+    }
+  }
 })();
 "#;
 
@@ -263,6 +319,9 @@ impl WebState {
 
     pub(crate) async fn refresh_snapshot(&self) -> Result<Value, ApiError> {
         let _guard = self.snapshot_fetch.lock().await;
+        if let Some((value, false)) = self.hub.snapshot() {
+            return Ok(value);
+        }
         let value = self.control.snapshot().await?;
         self.hub.install_snapshot(value.clone());
         Ok(value)
@@ -555,7 +614,7 @@ fn query_allowed(request: &Request<Incoming>, path: &str) -> bool {
     }
     let allowed: &[&str] = match path {
         "/api/events" | "/events" => &["cursor"],
-        "/api/connections" | "/connections" => &["offset", "limit", "query"],
+        "/api/connections" | "/connections" => &["offset", "limit"],
         _ => return false,
     };
     let mut seen = Vec::new();
@@ -639,10 +698,9 @@ async fn status_json(state: &WebState, request: &Request<Incoming>) -> Response<
     }
 }
 
-fn page_query(request: &Request<Incoming>) -> Result<(usize, usize, Option<String>), ()> {
+fn page_query(request: &Request<Incoming>) -> Result<(usize, usize), ()> {
     let mut offset = 0_usize;
     let mut limit = 50_usize;
-    let mut query = None;
     if let Some(raw) = request.uri().query() {
         for pair in raw.split('&') {
             let mut parts = pair.splitn(2, '=');
@@ -651,7 +709,6 @@ fn page_query(request: &Request<Incoming>) -> Result<(usize, usize, Option<Strin
             match key {
                 "offset" => offset = value.parse().map_err(|_| ())?,
                 "limit" => limit = value.parse().map_err(|_| ())?,
-                "query" => query = Some(value.to_owned()),
                 _ => return Err(()),
             }
         }
@@ -659,31 +716,25 @@ fn page_query(request: &Request<Incoming>) -> Result<(usize, usize, Option<Strin
     if !(1..=100).contains(&limit) {
         return Err(());
     }
-    Ok((offset, limit, query))
+    Ok((offset, limit))
 }
 
-async fn connection_data(
-    state: &WebState,
-    offset: usize,
-    limit: usize,
-    query: Option<String>,
-) -> Result<Value, ApiError> {
-    let mut extra = json!({"offset": offset, "limit": limit});
-    if let Some(query) = query {
-        extra["query"] = Value::String(query);
-    }
-    state.control.request("connections", extra).await
+async fn connection_data(state: &WebState, offset: usize, limit: usize) -> Result<Value, ApiError> {
+    state
+        .control
+        .request("connections", json!({"offset": offset, "limit": limit}))
+        .await
 }
 
 async fn connections_json(state: &WebState, request: &Request<Incoming>) -> Response<WebBody> {
     let Some((_, info)) = session(state, request) else {
         return plain(StatusCode::UNAUTHORIZED, "authentication required");
     };
-    let (offset, limit, query) = match page_query(request) {
+    let (offset, limit) = match page_query(request) {
         Ok(query) => query,
         Err(()) => return plain(StatusCode::BAD_REQUEST, "invalid page query"),
     };
-    match connection_data(state, offset, limit, query).await {
+    match connection_data(state, offset, limit).await {
         Ok(value) => json_response(value),
         Err(error) => api_error_response(&error, info.role),
     }
@@ -757,7 +808,10 @@ async fn overview(state: &WebState, request: Request<Incoming>) -> Response<WebB
             ));
         }
     }
-    html_response(StatusCode::OK, page_shell("Обзор", &info, &body, false))
+    html_response(
+        StatusCode::OK,
+        page_shell("Обзор", &info, &body, "overview", state.hub().latest()),
+    )
 }
 
 async fn routes_page(state: &WebState, request: &Request<Incoming>) -> Response<WebBody> {
@@ -830,7 +884,13 @@ async fn routes_page(state: &WebState, request: &Request<Incoming>) -> Response<
     }
     html_response(
         StatusCode::OK,
-        page_shell("Входы и маршруты", &info, &body, false),
+        page_shell(
+            "Входы и маршруты",
+            &info,
+            &body,
+            "routes",
+            state.hub().latest(),
+        ),
     )
 }
 
@@ -838,12 +898,13 @@ async fn connections_page(state: &WebState, request: &Request<Incoming>) -> Resp
     let Some((_, info)) = session(state, request) else {
         return redirect("/login");
     };
-    let (offset, limit, query) = match page_query(request) {
+    let (offset, limit) = match page_query(request) {
         Ok(query) => query,
         Err(()) => return plain(StatusCode::BAD_REQUEST, "invalid page query"),
     };
-    let mut body = String::from("<h1>Соединения</h1>");
-    match connection_data(state, offset, limit, query).await {
+    let mut body =
+        String::from("<h1>Соединения</h1><p id=\"connection-state\" class=\"stale\" hidden></p>");
+    match connection_data(state, offset, limit).await {
         Ok(value) => {
             let total = value.get("total").and_then(Value::as_u64).unwrap_or(0);
             let rows = value
@@ -858,9 +919,10 @@ async fn connections_page(state: &WebState, request: &Request<Incoming>) -> Resp
             if rows.is_empty() {
                 body.push_str("<p>Нет активных соединений.</p>");
             } else {
-                body.push_str("<table><thead><tr><th>ID</th><th>Вход</th><th>Транспорт</th><th>Состояние</th><th>Длительность</th><th>Запросы</th></tr></thead><tbody>");
+                body.push_str("<table id=\"connections\"><thead><tr><th>ID</th><th>Вход</th><th>Транспорт</th><th>Состояние</th><th>Длительность</th><th>Запросы</th></tr></thead><tbody>");
                 for row in rows {
-                    body.push_str("<tr>");
+                    let id = value_text(row.get("id").unwrap_or(&Value::Null));
+                    body.push_str(&format!("<tr data-connection-id=\"{}\">", escape_html(&id)));
                     for field in [
                         "id",
                         "listener",
@@ -895,7 +957,13 @@ async fn connections_page(state: &WebState, request: &Request<Incoming>) -> Resp
     }
     html_response(
         StatusCode::OK,
-        page_shell("Соединения", &info, &body, false),
+        page_shell(
+            "Соединения",
+            &info,
+            &body,
+            "connections",
+            state.hub().latest(),
+        ),
     )
 }
 
@@ -903,12 +971,19 @@ fn events_page(state: &WebState, request: &Request<Incoming>) -> Response<WebBod
     let Some((_, info)) = session(state, request) else {
         return redirect("/login");
     };
-    let cursor = sse_cursor(request).unwrap_or(0);
+    let cursor = sse_cursor(request).unwrap_or_else(|| {
+        state
+            .hub()
+            .replay_cursor(state.config.limits.sse_queue.saturating_sub(1))
+    });
     let body = format!(
         "<h1>События</h1><p>Лента ограничена; при разрыве или устаревшем курсоре панель запросит снимок.</p>\
          <ol id=\"events\" data-cursor=\"{cursor}\"></ol>"
     );
-    html_response(StatusCode::OK, page_shell("События", &info, &body, true))
+    html_response(
+        StatusCode::OK,
+        page_shell("События", &info, &body, "events", cursor),
+    )
 }
 
 async fn login_page(
@@ -1072,7 +1147,9 @@ fn events(state: Arc<WebState>, request: &Request<Incoming>) -> Response<WebBody
     };
     let cursor = match requested_cursor(request) {
         Ok(Some(cursor)) => cursor,
-        Ok(None) => state.hub().latest(),
+        Ok(None) => state
+            .hub()
+            .replay_cursor(state.config.limits.sse_queue.saturating_sub(1)),
         Err(()) => return plain(StatusCode::BAD_REQUEST, "invalid event cursor"),
     };
     let Ok(permit) = Arc::clone(&state.sse_permits).try_acquire_owned() else {
@@ -1102,32 +1179,33 @@ fn events(state: Arc<WebState>, request: &Request<Incoming>) -> Response<WebBody
     tokio::spawn(async move {
         let _permit = permit;
         if sender
-            .send(Bytes::from_static(b"retry: 3000\n\n"))
-            .await
+            .try_send(Bytes::from_static(b"retry: 3000\n\n"))
             .is_err()
         {
             return;
         }
         if let Some(reason) = resync_reason {
-            let _ = sender.send(Bytes::from(sse_resync(last, reason))).await;
+            let _ = sender.try_send(Bytes::from(sse_resync(last, reason)));
         }
         for event in catch_up {
             last = event.cursor;
             let data = sse_event(event, role);
-            if sender.send(Bytes::from(data)).await.is_err() {
+            if sender.try_send(Bytes::from(data)).is_err() {
                 return;
             }
         }
         let mut heartbeat = tokio::time::interval(Duration::from_millis(heartbeat));
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        // Skip Tokio's immediate first tick so a queued retry/catch-up frame
+        // has a chance to be consumed before a keepalive is enqueued.
+        heartbeat.reset();
         let mut validity = tokio::time::interval(Duration::from_secs(1));
         validity.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = heartbeat.tick() => {
                     if sender
-                        .send(Bytes::from_static(b": keepalive\n\n"))
-                        .await
+                        .try_send(Bytes::from_static(b": keepalive\n\n"))
                         .is_err()
                     {
                         break;
@@ -1221,14 +1299,11 @@ fn sse_resync(cursor: u64, reason: &'static str) -> String {
 }
 
 fn event_value(event: crate::control_protocol::Event, role: Role) -> Value {
-    let mut value = serde_json::to_value(event).unwrap_or(Value::Null);
-    if role != Role::Admin
-        && let Some(object) = value.as_object_mut()
-    {
-        object.remove("username");
-        object.remove("detail");
+    let raw = serde_json::to_value(event).unwrap_or(Value::Null);
+    if role == Role::Admin {
+        return raw;
     }
-    value
+    allow_fields(&raw, &["cursor", "kind", "at", "generation"])
 }
 
 fn static_css() -> Response<WebBody> {
@@ -1259,23 +1334,19 @@ fn static_js() -> Response<WebBody> {
     response
 }
 
-fn page_shell(title: &str, info: &SessionInfo, body: &str, script: bool) -> String {
+fn page_shell(title: &str, info: &SessionInfo, body: &str, screen: &str, cursor: u64) -> String {
     format!(
         r#"<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Angara · {title}</title><link rel="stylesheet" href="/static/app.css"></head>
-<body><header><strong>Angara</strong><nav><a href="/overview">Обзор</a><a href="/routes">Входы</a><a href="/connections">Соединения</a><a href="/events">События</a></nav>
+<body data-screen="{screen}" data-cursor="{cursor}"><header><strong>Angara</strong><nav><a href="/overview">Обзор</a><a href="/routes">Входы</a><a href="/connections">Соединения</a><a href="/events">События</a></nav>
 <span class="who">{} · {}</span><form method="post" action="/logout"><input type="hidden" name="csrf" value="{}"><button type="submit">Выйти</button></form></header>
-<main>{}</main>{}</body></html>"#,
+<main><p id="freshness" class="stale" hidden></p>{}</main><script src="/static/app.js" defer></script></body></html>"#,
         escape_html(&info.username),
         info.role.as_str(),
         escape_html(&info.csrf),
         body,
-        if script {
-            "<script src=\"/static/app.js\" defer></script>"
-        } else {
-            ""
-        }
+        cursor = cursor,
     )
 }
 

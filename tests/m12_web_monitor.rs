@@ -104,6 +104,30 @@ async fn m12_web_monitor02_event_marks_snapshot_stale_and_refreshes_once() {
     let connections: Value = serde_json::from_slice(&connections.body).expect("connections JSON");
     assert_eq!(connections["total"], 3);
 
+    // Concurrent snapshot readers share one refresh after an event.
+    let mut updated = m12::snapshot_fixture();
+    updated["generation"] = serde_json::json!(44);
+    updated["event_cursor"] = serde_json::json!(9);
+    writer.set_snapshot(updated);
+    writer.emit_event(9, "users_saved", Some("alice"), None);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let before = writer.snapshot_calls();
+    let mut c1 = m12::tls_client(address, &pki.ca).await;
+    let mut c2 = m12::tls_client(address, &pki.ca).await;
+    let mut c3 = m12::tls_client(address, &pki.ca).await;
+    let mut c4 = m12::tls_client(address, &pki.ca).await;
+    let headers = [("Cookie", cookie.as_str())];
+    let (r1, r2, r3, r4) = tokio::join!(
+        m12::get(&mut c1, &host, "/api/snapshot", &headers),
+        m12::get(&mut c2, &host, "/api/snapshot", &headers),
+        m12::get(&mut c3, &host, "/api/snapshot", &headers),
+        m12::get(&mut c4, &host, "/api/snapshot", &headers),
+    );
+    for response in [r1, r2, r3, r4] {
+        assert_eq!(response.head.status, 200);
+    }
+    assert_eq!(writer.snapshot_calls() - before, 1);
+
     server.shutdown().await;
 }
 
@@ -128,11 +152,15 @@ async fn m12_web_monitor01_pages_roles_and_connections_pages() {
     assert_eq!(overview.head.status, 200);
     assert!(overview.text().contains("Поколение"));
     assert!(overview.text().contains("Счётчики"));
+    assert!(overview.text().contains("data-screen=\"overview\""));
+    assert!(overview.text().contains("/static/app.js"));
 
     let routes = m12::get(&mut admin, &host, "/routes", &[("Cookie", &admin_cookie)]).await;
     assert_eq!(routes.head.status, 200);
     assert!(routes.text().contains("127.0.0.1:3128"));
     assert!(routes.text().contains("192.0.2.10"));
+    assert!(routes.text().contains("data-screen=\"routes\""));
+    assert!(routes.text().contains("/static/app.js"));
 
     let page = m12::get(
         &mut admin,
@@ -155,6 +183,14 @@ async fn m12_web_monitor01_pages_roles_and_connections_pages() {
     )
     .await;
     assert_eq!(invalid.head.status, 400);
+    let removed_query = m12::get(
+        &mut admin,
+        &host,
+        "/api/connections?query=x",
+        &[("Cookie", &admin_cookie)],
+    )
+    .await;
+    assert_eq!(removed_query.head.status, 400);
     let unknown = m12::get(
         &mut admin,
         &host,
@@ -182,6 +218,9 @@ async fn m12_web_monitor01_pages_roles_and_connections_pages() {
     assert_eq!(connections.head.status, 200);
     assert!(connections.text().contains("Следующая страница"));
     assert!(connections.text().contains("<td>100</td>"));
+    assert!(connections.text().contains("data-screen=\"connections\""));
+    assert!(connections.text().contains("data-connection-id=\"1\""));
+    assert!(connections.text().contains("/static/app.js"));
 
     let events = m12::get(&mut admin, &host, "/events", &[("Cookie", &admin_cookie)]).await;
     assert_eq!(events.head.status, 200);
@@ -195,6 +234,8 @@ async fn m12_web_monitor01_pages_roles_and_connections_pages() {
         Some("text/javascript; charset=utf-8")
     );
     assert!(js.text().contains("EventSource"));
+    assert!(js.text().contains("location.reload"));
+    assert!(js.text().contains("angara-connection"));
 
     let mut observer = m12::tls_client(address, &pki.ca).await;
     let observer_login = m12::login(

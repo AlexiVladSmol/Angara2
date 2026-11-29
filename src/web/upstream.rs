@@ -13,12 +13,16 @@ const MAX_BACKOFF: Duration = Duration::from_secs(5);
 pub(crate) async fn run(state: Arc<WebState>) {
     let mut backoff = MIN_BACKOFF;
     loop {
+        let had_snapshot = state.hub().snapshot().is_some();
         let cursor = state.hub().latest();
         match state.control().subscribe(cursor).await {
             Ok(mut subscription) => {
                 backoff = MIN_BACKOFF;
                 state.hub().set_connected(true, None);
-                state.hub().install_snapshot(subscription.snapshot.clone());
+                let changed = state.hub().install_snapshot(subscription.snapshot.clone());
+                if had_snapshot && !changed {
+                    state.hub().resync(subscription.cursor, "writer_restarted");
+                }
                 loop {
                     match subscription.next().await {
                         Ok(Some(envelope)) => {
