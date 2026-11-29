@@ -300,9 +300,10 @@ fi
 # --- non-loopback bind -----------------------------------------------------
 systemctl stop "$UNIT"
 wait_web_gone
-ip link add "$DUMMY" type dummy
+ip link add "$DUMMY" type veth peer name "${DUMMY}peer"
 ip addr add "$DUMMY_ADDR/32" dev "$DUMMY"
 ip link set "$DUMMY" up
+ip link set "${DUMMY}peer" up
 generate_tls "$DUMMY_ADDR"
 write_web_config "$DUMMY_ADDR:7029"
 systemctl reset-failed "$UNIT" >/dev/null 2>&1 || true
