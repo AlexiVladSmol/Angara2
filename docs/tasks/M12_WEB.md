@@ -659,7 +659,7 @@ API v1 не имеет операции закрытия. Экран «Соед�
 
 | ID | Автоматическая часть | Ручная часть | Ответственный | Критерий |
 | --- | --- | --- | --- | --- |
-| B01 | `tests/m12/systemd_web.sh`: install/disable/port/bind/unit isolation | Повторная установка, конфликт порта | DeepSeek/CI; стенд — владелец | Порт закрыт после install; enable только настроенный loopback; web failure не затрагивает proxy/TUI |
+| B01 | `tests/m12/systemd_web.sh`: install/disable/port/bind/unit isolation | Повторная установка, конфликт порта | DeepSeek/CI; стенд — владелец | Порт закрыт после install; enable только настроенный bind (по умолчанию loopback); web failure не затрагивает proxy/TUI |
 | B02 | `tests/m12_web_auth.rs`: TLS, empty store, first admin, proxy-user, roles | Firefox/Chromium SSH-туннель, CA | DeepSeek/CI; браузер — владелец | Вход только с доверенным TLS; proxy-учётка не входит; без сессии данных/SSE нет |
 | B03 | `tests/m12_web_auth.rs`, `tests/m12_web_sse.rs`: roles, cookie, CSRF, logout, timeout, revoke, EACCES | Прямой вызов маршрута, смена роли | DeepSeek/CI; браузер — владелец | Observer не пишет и не видит скрытые поля; revoked session теряет HTTP/SSE |
 | B04 | `tests/m12_web_http.rs`: Host/Origin/CSRF/CSP/limits/log scan | Синтетические секреты | DeepSeek/CI | Отказ до writer; CSP/экранирование; секретов нет в URL/логах/артефактах |
