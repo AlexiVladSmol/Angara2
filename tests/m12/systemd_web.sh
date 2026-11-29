@@ -317,9 +317,8 @@ ss -ltnp 2>/dev/null | grep -q "$DUMMY_ADDR:7029" \
     || fail "web did not bind the configured non-loopback address"
 ! ss -ltnp 2>/dev/null | grep -q '127.0.0.1:7029' \
     || fail "web also bound loopback on a non-loopback config"
-curl_web --resolve "panel:$DUMMY_ADDR:7029" -o /dev/null \
-    -w '%{http_code}' "https://$DUMMY_ADDR:7029/login" \
-    | grep -qx '200' || fail "non-loopback TLS page failed"
+code=$(curl_web -o /dev/null -w '%{http_code}' "https://$DUMMY_ADDR:7029/login")
+assert_eq "$code" "200" "non-loopback TLS page"
 ip link del "$DUMMY"
 
 # --- missing address and port conflict fail closed -------------------------
