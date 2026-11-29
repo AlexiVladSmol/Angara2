@@ -784,3 +784,86 @@ sudo -u nobody test -r /run/angara/control.sock && echo unexpected
 При аварийной остановке сначала сохраните `journalctl -u angara` и
 `angaractl status`, затем перезапускайте. Не вставляйте пароли, PHC и
 приватные ключи в Issue/PR/CI-артефакты.
+
+## 13. Локальная web-панель M12 (черновик контракта)
+
+Раздел фиксирует контракт M12; команды и файлы появятся в 12.2–12.6.
+Полный документ — [M12_WEB](tasks/M12_WEB.md). Панель обязательна для M12,
+но остаётся выключенной по умолчанию; её сбой не затрагивает proxy/TUI.
+
+### 13.1. Bind и включение
+
+IP и порт задаются в `/etc/angara-web/web.toml`; по умолчанию
+`127.0.0.1:7029`. Допустим назначенный системе IPv4/IPv6-адрес; wildcard
+`0.0.0.0`/`::` запрещён. Адрес не из loopback доступен из сети; ограничение
+firewall — ответственность администратора. Посмотреть адреса:
+`ip -br addr`.
+
+После реализации:
+
+```sh
+sudo systemctl enable --now angara-web.service
+sudo systemctl status angara-web.service
+```
+
+Установка и обновление не включают службу автоматически. Занятый или
+несуществующий адрес не должен затрагивать `angara.service` и TUI.
+
+### 13.2. TLS и SSH-туннель
+
+TLS обязателен; HTTP-fallback отсутствует. Для `127.0.0.1` сертификат должен
+содержать `IP:127.0.0.1` и `DNS:localhost`. Пример локального CA:
+
+```sh
+umask 077
+openssl req -x509 -newkey rsa:3072 -sha256 -days 3650 -nodes \
+  -keyout panel-ca.key -out panel-ca.pem \
+  -subj "/CN=Angara M12 local CA" \
+  -addext "basicConstraints=critical,CA:TRUE" \
+  -addext "keyUsage=critical,keyCertSign,cRLSign"
+cat >panel.ext <<'EOT'
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=IP:127.0.0.1,DNS:localhost
+EOT
+openssl req -newkey rsa:3072 -sha256 -nodes \
+  -keyout panel-key.pem -out panel.csr -subj "/CN=127.0.0.1"
+openssl x509 -req -sha256 -days 825 -in panel.csr \
+  -CA panel-ca.pem -CAkey panel-ca.key -CAcreateserial \
+  -extfile panel.ext -out panel-chain.pem
+```
+
+Импортируйте `panel-ca.pem` в доверенные корни браузера. Для другого адреса
+замените SAN на его IP (при необходимости добавьте DNS) и используйте тот
+же адрес в `bind` и в браузере. Файлы панели лежат отдельно от
+`/etc/angara`; web-служба не должна читать users-файл, конфигурацию и
+TLS-ключи прокси.
+
+SSH local forwarding:
+
+```sh
+ssh -L 7029:127.0.0.1:7029 user@server
+# затем https://127.0.0.1:7029/
+```
+
+### 13.3. Web-учётки
+
+Web-учётки отделены от пользователей прокси и хранятся в
+`/etc/angara-web/users.toml`. После реализации первая запись создаётся
+локально, скрытым вводом, только root:
+
+```sh
+sudo angara web user add --username operator --role admin
+```
+
+Пустое хранилище закрывает вход; автоматического «первого администратора»
+через браузер нет. Смена пароля, роли и отзыв аннулируют сессии. Точный
+формат, права и ограничения — в `M12_WEB.md`.
+
+### 13.4. Ограничения первой версии
+
+Панель не публикуется в интернет, не управляет несколькими серверами, не
+делает SSO и не перезапускает прокси. Экран «Соединения» только показывает
+состояние: операции закрытия соединения в API v1 нет. Для работы с другой
+машины используйте SSH-туннель и доверенный сертификат.

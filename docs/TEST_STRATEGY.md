@@ -258,6 +258,21 @@ cargo clippy --locked --all-targets -- -D warnings
 | A11 | `m11_api01`: события и общий курсор; `m11_tui` | Две TUI и независимый клиент, пропуск событий |
 | A12 | `m11_limits01`; полный regression `cargo test --locked` | Нагрузка без TUI и с медленными клиентами, RSS/латентность на стенде |
 
+### M12: локальная web-панель
+
+Полная матрица B01–B12 и пороги — в [M12_WEB](tasks/M12_WEB.md).
+Автоматическая часть: HTTP/HTTPS-тесты входа, TLS, ролей, cookie/CSRF,
+Host/Origin, CSP и лимитов; SSE-тесты общего fanout, cursor/Last-Event-ID,
+resync, медленного клиента и отзыва сессии; API users/blocks/ACL/config с
+реальным HTTP+CONNECT; конкурентные web/TUI версии и `operation_id`;
+systemd-проверки install/enable/disable/update/rollback, изоляции
+`InaccessiblePaths=/etc/angara` и `EACCES` на `control-read.sock`.
+Ручная часть: Firefox и Chromium через SSH-туннель, доверенный TLS,
+широкое/узкое окно, клавиатура, блокировка, ACL preview и восстановление
+SSE. B11-пороги (RSS, FD, p95, throughput) фиксируются до измерений.
+Для `src/`/`packaging/` PR M12 нужен `workflow_dispatch` с часовым soak по
+D57; стенд — по правилам #20.
+
 Скриншоты: `docs/screenshots/m11-wide.png` (120×32, пользователи) и
 `docs/screenshots/m11-narrow.png` (80×24, доступ). Они получены
 `examples/m11_screenshot.rs` на синтетических данных и не содержат реальных
