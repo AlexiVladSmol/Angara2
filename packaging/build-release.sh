@@ -160,6 +160,7 @@ mkdir -p "$DIST"/{bin,systemd,config,docs,examples,licenses,provenance}
 install -m 0755 "$BINARY" "$DIST/bin/angara"
 install -m 0644 "$SCRIPT_DIR/angara.service" "$DIST/systemd/angara.service"
 install -m 0644 "$SCRIPT_DIR/angara-control.service" "$DIST/systemd/angara-control.service"
+install -m 0644 "$SCRIPT_DIR/angara-web.service" "$DIST/systemd/angara-web.service"
 install -m 0755 "$SCRIPT_DIR/install.sh" "$DIST/install.sh"
 install -m 0755 "$SCRIPT_DIR/angaractl" "$DIST/angaractl"
 install -m 0755 "$SCRIPT_DIR/verify_manifest.py" "$DIST/verify_manifest.py"

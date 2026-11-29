@@ -1,0 +1,53 @@
+# Managed by Angara package. Use drop-ins for local changes.
+[Unit]
+Description=Angara local HTTPS web panel
+Documentation=file:///opt/angara/current/docs/ADMIN_GUIDE.md
+After=angara.service angara-control.service
+StartLimitIntervalSec=60s
+StartLimitBurst=3
+
+[Service]
+Type=exec
+User=angara-web
+Group=angara-web
+UMask=0077
+WorkingDirectory=/etc/angara-web
+ExecStart=/opt/angara/current/bin/angara web serve --config /etc/angara-web/web.toml
+Restart=on-failure
+RestartSec=2s
+KillMode=control-group
+TimeoutStartSec=15s
+TimeoutStopSec=15s
+
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=true
+InaccessiblePaths=/etc/angara
+ReadOnlyPaths=/etc/angara-web
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+
+LimitNOFILE=1024
+TasksMax=256
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=angara-web
+
+[Install]
+WantedBy=multi-user.target

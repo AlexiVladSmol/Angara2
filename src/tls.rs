@@ -30,11 +30,17 @@ pub const TLS_APP_BUFFER_BYTES: usize = 64 * 1024;
 #[derive(Clone)]
 pub(crate) struct PreparedTls {
     config: Arc<ServerConfig>,
+    leaf: CertificateDer<'static>,
 }
 
 impl PreparedTls {
     pub(crate) fn server_config(&self) -> Arc<ServerConfig> {
         Arc::clone(&self.config)
+    }
+
+    /// First certificate of the chain, used for listener SAN checks.
+    pub(crate) fn leaf_certificate(&self) -> &CertificateDer<'static> {
+        &self.leaf
     }
 }
 
@@ -133,6 +139,10 @@ pub(crate) fn prepare_listener(
     let key_bytes = read_tls_file(private_key_path, TlsFileKind::PrivateKey)?;
     let chain = parse_certificate_chain(&cert_bytes)?;
     let key = parse_private_key(&key_bytes)?;
+    let leaf = chain
+        .first()
+        .cloned()
+        .ok_or_else(|| TlsPrepError::new("tls", TlsErrorClass::InvalidChain))?;
 
     let provider = rustls::crypto::ring::default_provider();
     let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
@@ -158,6 +168,7 @@ pub(crate) fn prepare_listener(
 
     Ok(PreparedTls {
         config: Arc::new(config),
+        leaf,
     })
 }
 
@@ -241,7 +252,7 @@ fn read_tls_file(path: &Path, kind: TlsFileKind) -> Result<Zeroizing<Vec<u8>>, T
 }
 
 #[cfg(target_os = "linux")]
-fn effective_uid() -> Option<u32> {
+pub(crate) fn effective_uid() -> Option<u32> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     for line in status.lines() {
         let Some(rest) = line.strip_prefix("Uid:") else {

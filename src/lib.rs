@@ -34,3 +34,4 @@ mod tls;
 pub mod transport;
 pub mod tui;
 pub mod version;
+pub mod web;

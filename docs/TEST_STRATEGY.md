@@ -261,12 +261,15 @@ cargo clippy --locked --all-targets -- -D warnings
 ### M12: локальная web-панель
 
 Полная матрица B01–B12 и пороги — в [M12_WEB](tasks/M12_WEB.md).
-Автоматическая часть: HTTP/HTTPS-тесты входа, TLS, ролей, cookie/CSRF,
-Host/Origin, CSP и лимитов; SSE-тесты общего fanout, cursor/Last-Event-ID,
-resync, медленного клиента и отзыва сессии; API users/blocks/ACL/config с
-реальным HTTP+CONNECT; конкурентные web/TUI версии и `operation_id`;
-systemd-проверки install/enable/disable/update/rollback, изоляции
-`InaccessiblePaths=/etc/angara` и `EACCES` на `control-read.sock`.
+Автоматическая часть 12.2: `tests/m12_web_auth.rs` (TLS/SAN/срок, пустое
+хранилище, первый admin, отказ proxy-логину, роли, cookie/CSRF, logout,
+idle timeout, смена пароля/роли/отзыв, лимиты входа и сессий),
+`tests/m12_web_http.rs` (Host/Origin/CORS, 405, query, CSP/заголовки и
+лимиты), `tests/m12_web_sse.rs` (одна SSE на сессию, heartbeat, закрытие при
+logout/смене учётки), `tests/m12/install.sh` (unit и каталоги в `--destdir`,
+выключенная служба) и `tests/m12/systemd_web.sh` (install/disable, bind
+loopback и veth, конфликт порта, `InaccessiblePaths=/etc/angara`, `EACCES`
+на `control-read.sock`, SIGHUP-перечитывание).
 Ручная часть: Firefox и Chromium через SSH-туннель, доверенный TLS,
 широкое/узкое окно, клавиатура, блокировка, ACL preview и восстановление
 SSE. B11-пороги (RSS, FD, p95, throughput) фиксируются до измерений.

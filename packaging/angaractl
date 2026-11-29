@@ -11,6 +11,7 @@ SBINDIR=/usr/local/sbin
 VARLIB=/var/lib/angara
 SERVICE=angara.service
 CONTROL_SERVICE=angara-control.service
+WEB_SERVICE=angara-web.service
 SERVICE_USER=angara
 
 ARCHIVE=
@@ -225,7 +226,7 @@ check_release_metadata_conflicts() {
     [ -d "$BINDIR" ] && [ ! -L "$BINDIR" ] \
         || die "CLI directory is missing or is a symlink: $BINDIR"
     local unit_target unit_name
-    for unit_name in "$SERVICE" "$CONTROL_SERVICE"; do
+    for unit_name in "$SERVICE" "$CONTROL_SERVICE" "$WEB_SERVICE"; do
         unit_target="$UNIT_DIR/$unit_name"
         if [ -e "$unit_target" ]; then
             [ -f "$unit_target" ] && [ ! -L "$unit_target" ] \
@@ -270,17 +271,32 @@ install_release_metadata() {
         printf 'error: release directory does not exist: %s\n' "$release" >&2
         return 1
     }
+    if [ -x "$release/install.sh" ] \
+        && grep -q -- '--ensure-web-runtime' "$release/install.sh"; then
+        "$release/install.sh" --ensure-web-runtime >/dev/null || {
+            printf 'error: cannot create the angara-web runtime from %s\n' "$release" >&2
+            return 1
+        }
+    else
+        printf 'warning: release %s has no angara-web runtime support; run the full install.sh before enabling angara-web.service\n' \
+            "$release" >&2
+    fi
     install -d -m 0755 "$UNIT_DIR" || {
         printf 'error: cannot create unit directory: %s\n' "$UNIT_DIR" >&2
         return 1
     }
     UNIT_METADATA_CHANGED=0
     local unit_name
-    for unit_name in "$SERVICE" "$CONTROL_SERVICE"; do
+    for unit_name in "$SERVICE" "$CONTROL_SERVICE" "$WEB_SERVICE"; do
         if [ ! -f "$release/systemd/$unit_name" ]; then
-            if [ "$unit_name" = "$CONTROL_SERVICE" ]; then
-                if [ -e "$UNIT_DIR/$CONTROL_SERVICE" ]; then
-                    rm -f "$UNIT_DIR/$CONTROL_SERVICE" || return 1
+            if [ "$unit_name" = "$CONTROL_SERVICE" ] || [ "$unit_name" = "$WEB_SERVICE" ]; then
+                if [ -e "$UNIT_DIR/$unit_name" ]; then
+                    if [ "$unit_name" = "$WEB_SERVICE" ] \
+                        && command -v systemctl >/dev/null 2>&1; then
+                        systemctl disable "$WEB_SERVICE" >/dev/null 2>&1 || true
+                        systemctl stop "$WEB_SERVICE" >/dev/null 2>&1 || true
+                    fi
+                    rm -f "$UNIT_DIR/$unit_name" || return 1
                     UNIT_METADATA_CHANGED=1
                 fi
                 continue
@@ -355,6 +371,10 @@ set_previous() {
 
 control_unit_present() {
     [ -e "$UNIT_DIR/$CONTROL_SERVICE" ]
+}
+
+web_unit_present() {
+    [ -e "$UNIT_DIR/$WEB_SERVICE" ]
 }
 
 # Move an enabled writer from the old multi-user.target link to the new
@@ -858,6 +878,12 @@ command_status() {
         printf 'control_active_state=%s\n' "$(systemctl is-active "$CONTROL_SERVICE" 2>/dev/null || true)"
         printf 'control_unit_state=%s\n' "$(systemctl is-enabled "$CONTROL_SERVICE" 2>/dev/null || true)"
     fi
+    if web_unit_present; then
+        printf 'web_service=%s\n' "$WEB_SERVICE"
+        printf 'web_active_state=%s\n' "$(systemctl is-active "$WEB_SERVICE" 2>/dev/null || true)"
+        printf 'web_unit_state=%s\n' "$(systemctl is-enabled "$WEB_SERVICE" 2>/dev/null || true)"
+        printf 'web_logs=journalctl -u %s\n' "$WEB_SERVICE"
+    fi
     local pid
     pid=$(systemctl show -p MainPID --value "$SERVICE" 2>/dev/null || true)
     printf 'main_pid=%s\n' "${pid:-0}"
@@ -888,23 +914,27 @@ command_status() {
 command_uninstall() {
     require_root
     require_confirm
+    if web_unit_present && systemctl is-active --quiet "$WEB_SERVICE"; then
+        systemctl stop "$WEB_SERVICE" || die "systemctl stop $WEB_SERVICE failed"
+    fi
     if service_active; then
         stop_service
     fi
-    systemctl disable "$SERVICE" "$CONTROL_SERVICE" >/dev/null 2>&1 || true
-    rm -f "$UNIT_DIR/$SERVICE" "$UNIT_DIR/$CONTROL_SERVICE"
+    systemctl disable "$SERVICE" "$CONTROL_SERVICE" "$WEB_SERVICE" >/dev/null 2>&1 || true
+    rm -f "$UNIT_DIR/$SERVICE" "$UNIT_DIR/$CONTROL_SERVICE" "$UNIT_DIR/$WEB_SERVICE"
     rm -f "$BINDIR/angara" "$SBINDIR/angaractl"
     rm -f "$PREFIX/current" "$PREFIX/previous"
     if command -v systemctl >/dev/null 2>&1; then
         systemctl daemon-reload || true
-        systemctl reset-failed "$SERVICE" "$CONTROL_SERVICE" >/dev/null 2>&1 || true
+        systemctl reset-failed "$SERVICE" "$CONTROL_SERVICE" "$WEB_SERVICE" >/dev/null 2>&1 || true
     fi
     if [ "$PURGE" -eq 1 ]; then
-        rm -rf "$PREFIX" "$SYSCONFDIR" "$VARLIB"
+        rm -rf "$PREFIX" "$SYSCONFDIR" /etc/angara-web "$VARLIB"
         printf 'purged=yes\n'
     else
         printf 'purged=no\n'
         printf 'preserved=%s\n' "$SYSCONFDIR"
+        printf 'preserved=%s\n' /etc/angara-web
         printf 'preserved=%s\n' "$PREFIX/releases"
     fi
 }

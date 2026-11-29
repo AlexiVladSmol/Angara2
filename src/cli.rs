@@ -34,6 +34,8 @@ Usage:
   angara control-write --config <path> [--socket <path>] [--read-socket <path>]
   angara tui [--socket <path>]
   angara users hash [--password-stdin]
+  angara web serve --config <path>
+  angara web user <add|passwd|role|revoke|list> [options]
   angara --help";
 
 const HELP: &str = "\
@@ -46,6 +48,8 @@ Usage:
   angara control-write --config <path> [--socket <path>] [--read-socket <path>]
   angara tui [--socket <path>]
   angara users hash [--password-stdin]
+  angara web serve --config <path>
+  angara web user <add|passwd|role|revoke|list> [options]
   angara --help
 
 Commands:
@@ -56,12 +60,19 @@ Commands:
   tui                         Open the terminal control panel.
   users hash                  Read a password from the terminal without echo.
   users hash --password-stdin Read exactly one password line from stdin.
+  web serve --config <path>   Run the local HTTPS web panel.
+  web user add                Create a web account (root only).
+  web user passwd             Change a web password (root only).
+  web user role               Change a web role (root only).
+  web user revoke             Remove a web account (root only).
+  web user list               List web accounts and roles (root only).
   --version                   Print the version and stop.
   --help                      Print this help and stop.
 
 The password is never accepted through argv or an environment variable.
 Success prints one Argon2id PHC string to stdout. Without a terminal,
 `users hash` exits with code 2 and asks for the explicit --password-stdin mode.
+For `web user add|passwd`, `--password-stdin` is a test-only input mode.
 
 Exit codes:
   0  success
@@ -101,6 +112,7 @@ where
         Some("control-write") => run_control_write(args),
         Some("tui") => run_tui(args),
         Some("users") => run_users(args),
+        Some("web") => run_web(args),
         _ => usage_error("неизвестная команда или аргумент"),
     }
 }
@@ -226,6 +238,438 @@ fn read_password_stdin() -> Result<zeroize::Zeroizing<String>, auth::PasswordInp
 fn users_usage_error(message: &str) -> u8 {
     eprintln!("error: {message}");
     eprintln!("{USERS_USAGE}");
+    EXIT_USAGE
+}
+
+const WEB_USAGE: &str = "\
+Usage:
+  angara web serve --config <path>
+  angara web user add    --username <name> --role admin|observer [--password-stdin]
+  angara web user passwd --username <name> [--password-stdin]
+  angara web user role   --username <name> --role admin|observer
+  angara web user revoke --username <name>
+  angara web user list";
+
+fn run_web<I>(args: I) -> u8
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut args = args.into_iter();
+    let Some(command) = args.next() else {
+        return web_usage_error("не указана подкоманда web");
+    };
+    match command.to_str() {
+        Some("serve") => run_web_serve(args),
+        Some("user") => run_web_user(args),
+        Some("--help") | Some("-h") => {
+            if args.next().is_some() {
+                return web_usage_error("web --help не принимает аргументов");
+            }
+            println!("{WEB_USAGE}");
+            EXIT_OK
+        }
+        _ => web_usage_error("неизвестная подкоманда web"),
+    }
+}
+
+fn run_web_serve<I>(args: I) -> u8
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut config_path = None;
+    let mut arguments = args.into_iter();
+    while let Some(argument) = arguments.next() {
+        match argument.to_str() {
+            Some("--help") | Some("-h") => {
+                println!("Usage: angara web serve --config <path>");
+                return EXIT_OK;
+            }
+            Some("--config") => {
+                if config_path.is_some() {
+                    return web_usage_error("--config указан повторно");
+                }
+                let Some(value) = arguments.next() else {
+                    return web_usage_error("после --config требуется путь");
+                };
+                config_path = Some(PathBuf::from(value));
+            }
+            Some(value) if value.starts_with("--config=") => {
+                if config_path.is_some() {
+                    return web_usage_error("--config указан повторно");
+                }
+                config_path = Some(PathBuf::from(&value["--config=".len()..]));
+            }
+            _ => return web_usage_error("неподдерживаемый аргумент web serve"),
+        }
+    }
+    let Some(config_path) = config_path else {
+        return web_usage_error("не указан --config");
+    };
+    let config = match crate::web::WebConfig::load(&config_path) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return EXIT_CONFIG_ERROR;
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("angara-web")
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(_) => {
+            eprintln!("error: cannot build the web runtime");
+            return EXIT_SERVER_ERROR;
+        }
+    };
+    let result = runtime.block_on(async move {
+        let server = crate::web::WebServer::bind(config).await?;
+        eprintln!("angara-web: listening on https://{}", server.address());
+        wait_for_web_shutdown().await;
+        server.shutdown().await;
+        Ok::<(), crate::web::WebServerError>(())
+    });
+    match result {
+        Ok(()) => {
+            runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+            EXIT_OK
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+            EXIT_SERVER_ERROR
+        }
+    }
+}
+
+async fn wait_for_web_shutdown() {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(signal) => signal,
+                Err(_) => {
+                    let _ = tokio::signal::ctrl_c().await;
+                    return;
+                }
+            };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = terminate.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+fn run_web_user<I>(args: I) -> u8
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut arguments = args.into_iter();
+    let Some(command) = arguments.next() else {
+        return web_usage_error("не указана подкоманда web user");
+    };
+    let command = match command.to_str() {
+        Some("add") => "add",
+        Some("passwd") => "passwd",
+        Some("role") => "role",
+        Some("revoke") => "revoke",
+        Some("list") => "list",
+        Some("--help") | Some("-h") => {
+            println!("{WEB_USAGE}");
+            return EXIT_OK;
+        }
+        _ => return web_usage_error("неизвестная подкоманда web user"),
+    };
+
+    let mut username = None;
+    let mut role = None;
+    let mut password_stdin = false;
+    while let Some(argument) = arguments.next() {
+        let Some(flag) = argument.to_str() else {
+            return web_usage_error("неподдерживаемый аргумент web user");
+        };
+        if flag == "--help" || flag == "-h" {
+            println!("{WEB_USAGE}");
+            return EXIT_OK;
+        }
+        if flag == "--password-stdin" {
+            if password_stdin {
+                return web_usage_error("--password-stdin указан повторно");
+            }
+            password_stdin = true;
+            continue;
+        }
+        let (name, inline) = match flag.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (flag, None),
+        };
+        match name {
+            "--username" => {
+                if username.is_some() {
+                    return web_usage_error("--username указан повторно");
+                }
+                let value = match inline {
+                    Some(value) => OsString::from(value),
+                    None => match arguments.next() {
+                        Some(value) => value,
+                        None => return web_usage_error("после --username требуется имя"),
+                    },
+                };
+                username = Some(value.to_string_lossy().into_owned());
+            }
+            "--role" => {
+                if role.is_some() {
+                    return web_usage_error("--role указан повторно");
+                }
+                let value = match inline {
+                    Some(value) => value.to_owned(),
+                    None => match arguments.next() {
+                        Some(value) => value.to_string_lossy().into_owned(),
+                        None => return web_usage_error("после --role требуется роль"),
+                    },
+                };
+                let Some(value) = crate::web::Role::parse(&value) else {
+                    return web_usage_error("роль должна быть admin или observer");
+                };
+                role = Some(value);
+            }
+            _ => return web_usage_error("неподдерживаемый аргумент web user"),
+        }
+    }
+
+    if command == "list" {
+        if username.is_some() || role.is_some() || password_stdin {
+            return web_usage_error("web user list не принимает аргументов");
+        }
+        if !require_web_root() {
+            return EXIT_CONFIG_ERROR;
+        }
+        return web_user_list();
+    }
+    let Some(username) = username else {
+        return web_usage_error("не указан --username");
+    };
+    match command {
+        "add" if role.is_none() => {
+            return web_usage_error("для web user add требуется --role");
+        }
+        "passwd" if role.is_some() => {
+            return web_usage_error("web user passwd не принимает --role");
+        }
+        "role" if password_stdin => {
+            return web_usage_error("web user role не принимает --password-stdin");
+        }
+        "role" if role.is_none() => {
+            return web_usage_error("для web user role требуется --role");
+        }
+        "revoke" if role.is_some() || password_stdin => {
+            return web_usage_error("web user revoke принимает только --username");
+        }
+        _ => {}
+    }
+    if !require_web_root() {
+        return EXIT_CONFIG_ERROR;
+    }
+    match command {
+        "add" => web_user_add(&username, role.expect("validated role"), password_stdin),
+        "passwd" => web_user_passwd(&username, password_stdin),
+        "role" => web_user_role(&username, role.expect("validated role")),
+        "revoke" => web_user_revoke(&username),
+        _ => unreachable!(),
+    }
+}
+
+fn web_account_path() -> PathBuf {
+    PathBuf::from(crate::web::config::DEFAULT_ACCOUNTS_FILE)
+}
+
+fn require_web_root() -> bool {
+    if crate::web::is_root() {
+        true
+    } else {
+        eprintln!("error: команда angara web user требует root");
+        false
+    }
+}
+
+fn web_user_add(username: &str, role: crate::web::Role, password_stdin: bool) -> u8 {
+    let password = match read_web_password(password_stdin) {
+        Ok(password) => password,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return EXIT_CONFIG_ERROR;
+        }
+    };
+    let salt = match auth::generate_salt() {
+        Ok(salt) => salt,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return EXIT_CONFIG_ERROR;
+        }
+    };
+    let phc = match auth::hash_password(password.as_str(), &salt) {
+        Ok(phc) => phc,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return EXIT_CONFIG_ERROR;
+        }
+    };
+    let path = web_account_path();
+    let mut editor = match crate::web::AccountEditor::open(&path) {
+        Ok(editor) => editor,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return EXIT_CONFIG_ERROR;
+        }
+    };
+    if let Err(error) = editor.add(username, role, &phc) {
+        eprintln!("error: {error}");
+        return EXIT_CONFIG_ERROR;
+    }
+    println!("web account added: {username} role={}", role.as_str());
+    reload_web_service();
+    EXIT_OK
+}
+
+fn web_user_passwd(username: &str, password_stdin: bool) -> u8 {
+    let password = match read_web_password(password_stdin) {
+        Ok(password) => password,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return EXIT_CONFIG_ERROR;
+        }
+    };
+    let salt = match auth::generate_salt() {
+        Ok(salt) => salt,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return EXIT_CONFIG_ERROR;
+        }
+    };
+    let phc = match auth::hash_password(password.as_str(), &salt) {
+        Ok(phc) => phc,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return EXIT_CONFIG_ERROR;
+        }
+    };
+    let path = web_account_path();
+    let mut editor = match crate::web::AccountEditor::open(&path) {
+        Ok(editor) => editor,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return EXIT_CONFIG_ERROR;
+        }
+    };
+    if let Err(error) = editor.set_password(username, &phc) {
+        eprintln!("error: {error}");
+        return EXIT_CONFIG_ERROR;
+    }
+    println!("web password changed: {username}");
+    reload_web_service();
+    EXIT_OK
+}
+
+fn web_user_role(username: &str, role: crate::web::Role) -> u8 {
+    let path = web_account_path();
+    let mut editor = match crate::web::AccountEditor::open(&path) {
+        Ok(editor) => editor,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return EXIT_CONFIG_ERROR;
+        }
+    };
+    if let Err(error) = editor.set_role(username, role) {
+        eprintln!("error: {error}");
+        return EXIT_CONFIG_ERROR;
+    }
+    println!("web role changed: {username} role={}", role.as_str());
+    reload_web_service();
+    EXIT_OK
+}
+
+fn web_user_revoke(username: &str) -> u8 {
+    let path = web_account_path();
+    let mut editor = match crate::web::AccountEditor::open(&path) {
+        Ok(editor) => editor,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return EXIT_CONFIG_ERROR;
+        }
+    };
+    if let Err(error) = editor.revoke(username) {
+        eprintln!("error: {error}");
+        return EXIT_CONFIG_ERROR;
+    }
+    println!("web account revoked: {username}");
+    reload_web_service();
+    EXIT_OK
+}
+
+fn web_user_list() -> u8 {
+    let path = web_account_path();
+    let accounts = match crate::web::AccountSet::load(&path) {
+        Ok(accounts) => accounts,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return EXIT_CONFIG_ERROR;
+        }
+    };
+    for (username, role) in accounts.list() {
+        println!("{username} {}", role.as_str());
+    }
+    EXIT_OK
+}
+
+fn read_web_password(password_stdin: bool) -> Result<zeroize::Zeroizing<String>, String> {
+    if password_stdin {
+        return read_password_stdin().map_err(|error| error.to_string());
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err("stdin is not a terminal; use --password-stdin for automated tests".to_owned());
+    }
+    let first = rpassword::prompt_password("Password: ")
+        .map_err(|_| "cannot read the password from the terminal".to_owned())?;
+    let confirmation = rpassword::prompt_password("Confirm password: ")
+        .map_err(|_| "cannot read the password confirmation from the terminal".to_owned())?;
+    let first = zeroize::Zeroizing::new(first);
+    let confirmation = zeroize::Zeroizing::new(confirmation);
+    let first = auth::prepare_password(first.as_str()).map_err(|error| error.to_string())?;
+    let confirmation =
+        auth::prepare_password(confirmation.as_str()).map_err(|error| error.to_string())?;
+    if first.as_str() != confirmation.as_str() {
+        return Err("password confirmation does not match".to_owned());
+    }
+    Ok(first)
+}
+
+fn reload_web_service() {
+    let result = std::process::Command::new("systemctl")
+        .args([
+            "kill",
+            "--signal=HUP",
+            "--kill-whom=main",
+            "angara-web.service",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    if !result.is_ok_and(|status| status.success()) {
+        eprintln!(
+            "warning: cannot signal angara-web.service; the new accounts file applies at the next start"
+        );
+    }
+}
+
+fn web_usage_error(message: &str) -> u8 {
+    eprintln!("error: {message}");
+    eprintln!("{WEB_USAGE}");
     EXIT_USAGE
 }
 

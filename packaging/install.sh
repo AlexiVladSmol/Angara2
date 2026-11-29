@@ -24,10 +24,14 @@ CANDIDATE_ONLY=0
 NO_SYSTEMD=0
 NO_OWNER=0
 CHECK_SERVICE_USER=0
+ENSURE_WEB_RUNTIME=0
 SERVICE=angara.service
 CONTROL_SERVICE=angara-control.service
+WEB_SERVICE=angara-web.service
 SERVICE_USER=angara
+WEB_SERVICE_USER=angara-web
 ADMIN_GROUP=angara-admin
+WEB_SYSCONFDIR=/etc/angara-web
 WORKDIR=
 STAGING_RELEASE=
 STAGED_SOURCE=
@@ -120,7 +124,7 @@ validate_service_user() {
             || die "group $SERVICE_USER must not be GID 0"
         [ "$user_gid" = "$group_gid" ] \
             || die "user $SERVICE_USER primary GID $user_gid does not match group GID $group_gid"
-        [ -z "$members" ] \
+        [ -z "$members" ] || [ "$members" = "$WEB_SERVICE_USER" ] \
             || die "group $SERVICE_USER has unexpected members ($members); refusing to adopt it"
         if gid_has_other_users "$group_gid"; then
             die "group $SERVICE_USER GID $group_gid is the primary group of another passwd entry; refusing to adopt it"
@@ -135,7 +139,7 @@ validate_service_user() {
             members=$(printf '%s\n' "$group_entry" | cut -d: -f4)
             [ "$group_gid" -ne 0 ] \
                 || die "group $SERVICE_USER must not be GID 0"
-            [ -z "$members" ] \
+            [ -z "$members" ] || [ "$members" = "$WEB_SERVICE_USER" ] \
                 || die "group $SERVICE_USER exists with members ($members); refusing to adopt it"
             if gid_has_other_users "$group_gid"; then
                 die "existing group $SERVICE_USER GID $group_gid is the primary group of a passwd entry; refusing to adopt it"
@@ -174,6 +178,8 @@ Options:
                            the active unit, helper, config or symlinks.
   --no-systemd             Do not call systemctl daemon-reload.
   --check-service-user     Validate an existing angara user/group and exit.
+  --ensure-web-runtime     Create/validate the angara-web user, groups and
+                           /etc/angara-web directories, then exit.
   -h, --help               Show this help.
 EOF
 }
@@ -196,10 +202,111 @@ while [ "$#" -gt 0 ]; do
         --no-systemd) NO_SYSTEMD=1; shift ;;
         --no-owner) NO_OWNER=1; shift ;;
         --check-service-user) CHECK_SERVICE_USER=1; shift ;;
+        --ensure-web-runtime) ENSURE_WEB_RUNTIME=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown argument: $1" ;;
     esac
 done
+
+# Validate the dedicated web UID.  It must not be root, must use a nologin
+# shell, and may only belong to its own group plus the two Angara groups whose
+# membership is required for the public writer socket and peer check.
+validate_web_service_user() {
+    local user_entry uid gid home shell group_entry group_gid members groups group_name
+    if getent passwd "$WEB_SERVICE_USER" >/dev/null 2>&1; then
+        user_entry=$(getent passwd "$WEB_SERVICE_USER")
+        uid=$(printf '%s\n' "$user_entry" | cut -d: -f3)
+        gid=$(printf '%s\n' "$user_entry" | cut -d: -f4)
+        home=$(printf '%s\n' "$user_entry" | cut -d: -f6)
+        shell=$(printf '%s\n' "$user_entry" | cut -d: -f7)
+        [ "$uid" -ne 0 ] || die "user $WEB_SERVICE_USER must not be UID 0"
+        case "$shell" in
+            */nologin|*/false) ;;
+            *) die "user $WEB_SERVICE_USER exists with an interactive shell ($shell); refusing to adopt it" ;;
+        esac
+        case "$home" in
+            /nonexistent|/var/lib/angara-web|/var/lib/angara-web/*) ;;
+            *) die "user $WEB_SERVICE_USER exists with unexpected home ($home); refusing to adopt it" ;;
+        esac
+        getent group "$WEB_SERVICE_USER" >/dev/null 2>&1 \
+            || die "user $WEB_SERVICE_USER has no matching $WEB_SERVICE_USER group"
+        group_entry=$(getent group "$WEB_SERVICE_USER")
+        group_gid=$(printf '%s\n' "$group_entry" | cut -d: -f3)
+        members=$(printf '%s\n' "$group_entry" | cut -d: -f4)
+        [ "$group_gid" -ne 0 ] \
+            || die "group $WEB_SERVICE_USER must not be GID 0"
+        [ "$gid" = "$group_gid" ] \
+            || die "user $WEB_SERVICE_USER primary GID $gid does not match group GID $group_gid"
+        [ -z "$members" ] \
+            || die "group $WEB_SERVICE_USER has unexpected members ($members); refusing to adopt it"
+        groups=$(id -nG "$WEB_SERVICE_USER" 2>/dev/null || true)
+        for group_name in $groups; do
+            case "$group_name" in
+                "$WEB_SERVICE_USER"|"$SERVICE_USER"|"$ADMIN_GROUP") ;;
+                *) die "user $WEB_SERVICE_USER has unexpected supplementary group $group_name; refusing to adopt it" ;;
+            esac
+        done
+    else
+        if getent group "$WEB_SERVICE_USER" >/dev/null 2>&1; then
+            group_entry=$(getent group "$WEB_SERVICE_USER")
+            group_gid=$(printf '%s\n' "$group_entry" | cut -d: -f3)
+            members=$(printf '%s\n' "$group_entry" | cut -d: -f4)
+            [ "$group_gid" -ne 0 ] \
+                || die "group $WEB_SERVICE_USER must not be GID 0"
+            [ -z "$members" ] \
+                || die "group $WEB_SERVICE_USER exists with members ($members); refusing to adopt it"
+        fi
+    fi
+}
+
+ensure_web_service_user() {
+    [ "$CANDIDATE_ONLY" -eq 0 ] || return 0
+    [ -z "$DESTDIR" ] || return 0
+    [ "$NO_OWNER" -eq 0 ] || return 0
+    validate_web_service_user
+    if ! getent passwd "$WEB_SERVICE_USER" >/dev/null 2>&1; then
+        if getent group "$WEB_SERVICE_USER" >/dev/null 2>&1; then
+            useradd --system --gid "$WEB_SERVICE_USER" --home-dir /nonexistent \
+                --shell /usr/sbin/nologin --no-create-home \
+                --groups "$SERVICE_USER,$ADMIN_GROUP" \
+                --comment "Angara web panel" "$WEB_SERVICE_USER"
+        else
+            useradd --system --user-group --home-dir /nonexistent \
+                --shell /usr/sbin/nologin --no-create-home \
+                --groups "$SERVICE_USER,$ADMIN_GROUP" \
+                --comment "Angara web panel" "$WEB_SERVICE_USER"
+        fi
+    else
+        local groups group_name
+        groups=$(id -nG "$WEB_SERVICE_USER" 2>/dev/null || true)
+        for group_name in "$SERVICE_USER" "$ADMIN_GROUP"; do
+            if ! printf '%s\n' "$groups" | tr ' ' '\n' | grep -qx "$group_name"; then
+                usermod -aG "$group_name" "$WEB_SERVICE_USER"
+            fi
+        done
+    fi
+    validate_web_service_user
+}
+
+if [ "$ENSURE_WEB_RUNTIME" -eq 1 ]; then
+    [ -z "$DESTDIR_INPUT" ] || die "--ensure-web-runtime does not support --destdir"
+    [ "$(id -u)" -eq 0 ] || die "--ensure-web-runtime requires root"
+    getent group "$SERVICE_USER" >/dev/null 2>&1 \
+        || die "group $SERVICE_USER is missing; install the proxy first"
+    getent group "$ADMIN_GROUP" >/dev/null 2>&1 \
+        || die "group $ADMIN_GROUP is missing; install the proxy first"
+    ensure_web_service_user
+    [ ! -L "$WEB_SYSCONFDIR" ] || die "$WEB_SYSCONFDIR must not be a symlink"
+    [ ! -e "$WEB_SYSCONFDIR" ] || [ -d "$WEB_SYSCONFDIR" ] \
+        || die "$WEB_SYSCONFDIR is not a directory"
+    [ ! -L "$WEB_SYSCONFDIR/tls" ] || die "$WEB_SYSCONFDIR/tls must not be a symlink"
+    install -d -m 0750 -o root -g "$WEB_SERVICE_USER" "$WEB_SYSCONFDIR"
+    install -d -m 0750 -o root -g "$WEB_SERVICE_USER" "$WEB_SYSCONFDIR/tls"
+    chown root:"$WEB_SERVICE_USER" "$WEB_SYSCONFDIR" "$WEB_SYSCONFDIR/tls"
+    chmod 0750 "$WEB_SYSCONFDIR" "$WEB_SYSCONFDIR/tls"
+    printf 'web_runtime=ready\n'
+    exit 0
+fi
 
 if [ "$CHECK_SERVICE_USER" -eq 1 ]; then
     validate_service_user
@@ -357,19 +464,20 @@ install_managed_unit() {
     local source_name=$1 unit_name=$2 target
     target=$(path "$UNIT_DIR/$unit_name")
     if [ ! -f "$RELEASE_DIR/systemd/$source_name" ]; then
-        # Older accepted archives have no privileged control unit. Installing
-        # such an archive with the newer installer must remain possible, and a
-        # stale control unit from a newer release must not survive a downgrade.
-        if [ "$source_name" = "$CONTROL_SERVICE" ]; then
+        # Older accepted archives have no privileged control or web unit.
+        # Installing such an archive with the newer installer must remain
+        # possible, and a stale unit from a newer release must not survive a
+        # downgrade.
+        if [ "$source_name" = "$CONTROL_SERVICE" ] || [ "$source_name" = "$WEB_SERVICE" ]; then
             if [ -e "$target" ]; then
                 [ -f "$target" ] && [ ! -L "$target" ] \
-                    || die "existing control unit is not a regular managed file: $target"
+                    || die "existing $unit_name is not a regular managed file: $target"
                 grep -q '^# Managed by Angara package' "$target" \
-                    || die "existing control unit is foreign and will not be removed: $target"
+                    || die "existing $unit_name is foreign and will not be removed: $target"
                 if [ -z "$DESTDIR" ] && [ "$NO_SYSTEMD" -eq 0 ] \
                     && command -v systemctl >/dev/null 2>&1; then
-                    systemctl disable "$CONTROL_SERVICE" >/dev/null 2>&1 || true
-                    systemctl stop "$CONTROL_SERVICE" >/dev/null 2>&1 || true
+                    systemctl disable "$unit_name" >/dev/null 2>&1 || true
+                    systemctl stop "$unit_name" >/dev/null 2>&1 || true
                 fi
                 rm -f "$target"
                 UNIT_CHANGED=1
@@ -458,7 +566,7 @@ check_managed_dir() {
     fi
 }
 
-for managed_root in "$PREFIX" "$SYSCONFDIR" "$UNIT_DIR" "$BINDIR" "$SBINDIR" "$VARLIB"; do
+for managed_root in "$PREFIX" "$SYSCONFDIR" "$WEB_SYSCONFDIR" "$UNIT_DIR" "$BINDIR" "$SBINDIR" "$VARLIB"; do
     validate_managed_template "$managed_root"
 done
 
@@ -469,9 +577,12 @@ for managed in \
     "$(path "$SYSCONFDIR")" \
     "$(path "$SYSCONFDIR/tls")" \
     "$(path "$SYSCONFDIR/angara.toml")" \
+    "$(path "$WEB_SYSCONFDIR")" \
+    "$(path "$WEB_SYSCONFDIR/tls")" \
     "$(path "$UNIT_DIR")" \
     "$(path "$UNIT_DIR/$SERVICE")" \
     "$(path "$UNIT_DIR/$CONTROL_SERVICE")" \
+    "$(path "$UNIT_DIR/$WEB_SERVICE")" \
     "$(path "$BINDIR")" \
     "$(path "$SBINDIR")" \
     "$(path "$SBINDIR/angaractl")" \
@@ -487,6 +598,8 @@ for managed_dir in \
     "$(path "$PREFIX/state")" \
     "$(path "$SYSCONFDIR")" \
     "$(path "$SYSCONFDIR/tls")" \
+    "$(path "$WEB_SYSCONFDIR")" \
+    "$(path "$WEB_SYSCONFDIR/tls")" \
     "$(path "$UNIT_DIR")" \
     "$(path "$BINDIR")" \
     "$(path "$SBINDIR")" \
@@ -499,6 +612,7 @@ done
 preflight_managed_conflicts() {
     [ "$CANDIDATE_ONLY" -eq 0 ] || return 0
     local unit_target helper_target config_target current bin_link previous
+    local control_unit_target web_unit_target
     unit_target=$(path "$UNIT_DIR/$SERVICE")
     if [ -e "$unit_target" ]; then
         [ -f "$unit_target" ] && [ ! -L "$unit_target" ] \
@@ -512,6 +626,13 @@ preflight_managed_conflicts() {
             || die "existing control unit is not a regular managed file: $control_unit_target"
         grep -q '^# Managed by Angara package' "$control_unit_target" \
             || die "existing control unit is foreign and will not be overwritten: $control_unit_target"
+    fi
+    web_unit_target=$(path "$UNIT_DIR/$WEB_SERVICE")
+    if [ -e "$web_unit_target" ]; then
+        [ -f "$web_unit_target" ] && [ ! -L "$web_unit_target" ] \
+            || die "existing web unit is not a regular managed file: $web_unit_target"
+        grep -q '^# Managed by Angara package' "$web_unit_target" \
+            || die "existing web unit is foreign and will not be overwritten: $web_unit_target"
     fi
     helper_target=$(path "$SBINDIR/angaractl")
     if [ -e "$helper_target" ]; then
@@ -564,12 +685,15 @@ preflight_managed_conflicts
 
 ensure_service_user
 ensure_admin_group
+ensure_web_service_user
 ensure_dir "$(path "$PREFIX")" 0755 root root
 ensure_dir "$(path "$PREFIX/releases")" 0755 root root
 if [ "$CANDIDATE_ONLY" -eq 0 ]; then
     ensure_dir "$(path "$PREFIX/state")" 0755 root root
     ensure_dir "$(path "$SYSCONFDIR")" 0750 root "$SERVICE_USER"
     ensure_dir "$(path "$SYSCONFDIR/tls")" 0750 root "$SERVICE_USER"
+    ensure_dir "$(path "$WEB_SYSCONFDIR")" 0750 root "$WEB_SERVICE_USER"
+    ensure_dir "$(path "$WEB_SYSCONFDIR/tls")" 0750 root "$WEB_SERVICE_USER"
     ensure_dir "$(path "$VARLIB")" 0700 root root
     ensure_dir "$(path "$VARLIB/backups")" 0700 root root
     if [ -z "$DESTDIR" ] && [ "$NO_OWNER" -eq 0 ] && [ "$(id -u)" -eq 0 ]; then
@@ -621,6 +745,7 @@ CONFIG_PRESERVED=0
 if [ "$CANDIDATE_ONLY" -eq 0 ]; then
     install_managed_unit "$SERVICE" "$SERVICE"
     install_managed_unit "$CONTROL_SERVICE" "$CONTROL_SERVICE"
+    install_managed_unit "$WEB_SERVICE" "$WEB_SERVICE"
 
     CONFIG_TARGET=$(path "$SYSCONFDIR/angara.toml")
     if [ -e "$CONFIG_TARGET" ]; then
@@ -721,4 +846,6 @@ else
     printf 'next: systemctl enable %s %s\n' "$SERVICE" "$CONTROL_SERVICE"
     printf 'next: systemctl start %s %s\n' "$SERVICE" "$CONTROL_SERVICE"
     printf 'next: add administrators to group %s (read socket group %s)\n' "$ADMIN_GROUP" "$SERVICE_USER"
+    printf 'next: configure %s/web.toml and TLS, create a web account, then enable %s\n' \
+        "$WEB_SYSCONFDIR" "$WEB_SERVICE"
 fi
