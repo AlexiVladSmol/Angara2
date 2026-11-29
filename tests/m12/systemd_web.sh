@@ -346,6 +346,7 @@ wait_web_active
 wait_web_http
 
 # Reinstall must not enable or start a stopped/disabled unit.
+systemctl disable "$UNIT" >/dev/null 2>&1 || true
 systemctl stop "$UNIT"
 wait_web_gone
 if [ -n "${M12_ARCHIVE:-}" ]; then
