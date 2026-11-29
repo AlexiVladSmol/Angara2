@@ -83,8 +83,9 @@ private_key_file = "/etc/angara-web/tls/panel-key.pem"
 - Несуществующий, занятый или недоступный адрес: `angara-web.service` не
   стартует; proxy и TUI работают. Ошибка содержит bind и errno, без секретов.
 - Host/Origin allow-list строится из фактического bind: authority
-  `<ip>:<port>`; для loopback дополнительно разрешается `localhost:<port>`
-  (см. TLS SAN). Никаких wildcard/подстановок из заголовков.
+  `<ip>:<port>`; для IPv6 — `[<ip>]:<port>`; для loopback дополнительно
+  разрешается `localhost:<port>` (см. TLS SAN). Никаких wildcard/подстановок
+  из заголовков.
 
 ### 3.2. TLS
 
@@ -95,7 +96,7 @@ TLS обязателен. HTTP-fallback и автоматический redirect
   версии.
 - Сертификат должен содержать SAN для фактического bind IP. Для
   `127.0.0.1` обязательны `IP:127.0.0.1` и `DNS:localhost`; для `::1` —
-  `IP:::1` (или полная IPv6-запись) и `DNS:localhost`.
+  `IP:0:0:0:0:0:0:0:1` (полная IPv6-запись) и `DNS:localhost`.
 - Для не-loopback адреса добавляется IP SAN; DNS SAN — по желанию
   администратора, если он обращается по имени.
 - Файлы: каталог `0750 root:angara-web`; chain `0640
@@ -349,7 +350,21 @@ Web-служба пишет в journald безопасную запись: web-�
 - `disabled`/`restart_required`/`conflict`/`unknown_result` передаются
   без подмены на «успех»; браузер показывает действующую версию.
 
-### 6.1. Ошибки web → HTTP
+### 6.1. Экран → операция → роль → результат
+
+| Экран | Операция API v1 | Роль | Результат в UI |
+| --- | --- | --- | --- |
+| Вход/сессия | `login`/`logout` (web) | до входа/сессия | cookie/CSRF или безопасная ошибка |
+| Обзор | `snapshot`, `status` | observer/admin | состояние, поколение, счётчики, свежесть |
+| Входы и маршруты | `snapshot`/`status` (проекция) | observer/admin | ID/transport; bind/egress — admin |
+| Соединения | `connections` | observer/admin | страницы; завершение выбранной строки только отображается |
+| Пользователи | `users`, `user.add`, `user.password` | admin | `WriteOutcome`, conflict/unknown |
+| Блокировки | `blocks`, `block.set`, `block.clear` | admin | `WriteOutcome`, 407/200 на реальном запросе |
+| Доступ | `access`, `access.preview`, `access.apply` | admin | preview и `applied`/конфликт |
+| Конфигурация | `config`, `config.validate`, `config.apply` | observer (read)/admin | `ReloadOutcome`/`WriteOutcome`, restart-required |
+| События | `events`, `subscribe`/SSE | observer/admin | отфильтрованное событие/resync |
+
+### 6.2. Ошибки web → HTTP
 
 | API `code` | HTTP | Примечание |
 | --- | --- | --- |
@@ -369,7 +384,7 @@ Web-служба пишет в journald безопасную запись: web-�
 | `shutting_down` | 503 | остановка |
 | `internal` | 500 | без деталей |
 
-### 6.2. Матрица ролей и полей
+### 6.3. Матрица ролей и полей
 
 Фильтрация выполняется **на сервере** до сериализации и до SSE. Скрытое
 поле не должно появляться в JSON, HTML, SSE или ошибке.
@@ -401,6 +416,56 @@ Web-служба пишет в journald безопасную запись: web-�
 Если владелец решит иначе, матрица меняется отдельным решением; UI не может
 расширять права. Для observer скрытые страницы возвращают `403`, а не пустой
 список, чтобы не имитировать отсутствие данных.
+
+### 6.4. Контрактные примеры
+
+Успешная запись `user.add` (пароль — синтетический placeholder):
+
+```json
+POST /api/users
+{"username":"alice","password":"<synth>","password_confirm":"<synth>",
+ "operation_id":"web-0123456789abcdef0123456789abcdef","expected_version":"sha256:aaaa"}
+
+200 {"state":"applied","saved":true,"version":"sha256:bbbb",
+     "generation":43,"applied":true}
+```
+
+Конфликт версии — `409`, запись не выполнена:
+
+```json
+{"code":"conflict","message":"file changed since the form was opened",
+ "current_version":"sha256:cccc","current_generation":43}
+```
+
+`invalid_candidate` — `422`, файл не заменён:
+
+```json
+{"code":"invalid_candidate","message":"candidate rejected by validator",
+ "fields":["access.rules[2].ports"]}
+```
+
+`restart_required` — `409`, активна прежняя политика:
+
+```json
+{"code":"restart_required","message":"listener change requires restart",
+ "current_version":"sha256:dddd","current_generation":43}
+```
+
+`unknown_result` — `409`, запись могла произойти; автоматического повтора нет:
+
+```json
+{"code":"unknown_result","message":"answer lost after possible write",
+ "saved":true,"current_version":"sha256:eeee","current_generation":43}
+```
+
+Потеря ответа и повтор:
+
+1. Web сохраняет `operation_id` `web-...` в состоянии формы.
+2. После обрыва показывает «результат неизвестен» и GET `config`/`users`
+   сверяет версии/объект.
+3. Если writer ещё помнит id (≤10 минут, тот же instance), повтор с тем же
+   `web-...` возвращает сохранённый результат. После смены `instance_id` или
+   окна — только явная повторная операция, без автоматического повтора.
 
 ## 7. SSE и синхронизация
 
