@@ -270,6 +270,10 @@ logout/смене учётки), `tests/m12/install.sh` (unit и каталог�
 выключенная служба) и `tests/m12/systemd_web.sh` (install/disable, bind
 loopback и veth, конфликт порта, `InaccessiblePaths=/etc/angara`, `EACCES`
 на `control-read.sock`, SIGHUP-перечитывание).
+Автоматическая часть 12.3: `tests/m12_web_monitor.rs` (экраны overview/routes/
+connections/events, observer-проекция, страницы по 100 записей) и
+`tests/m12_web_sse.rs` (fanout, `Last-Event-ID`, роли, resync с одним снимком,
+рестарт writer-а/instance, закрытие медленной сессии).
 Ручная часть: Firefox и Chromium через SSH-туннель, доверенный TLS,
 широкое/узкое окно, клавиатура, блокировка, ACL preview и восстановление
 SSE. B11-пороги (RSS, FD, p95, throughput) фиксируются до измерений.

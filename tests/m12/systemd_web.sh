@@ -219,6 +219,18 @@ check_login_and_rotation() {
     assert_eq "$status" "200" "web reads the real writer status"
     grep -q '"generation"' "$TMP/status.json" \
         || fail "web status has no writer generation"
+    status=$(curl_web -b "$jar" -o "$TMP/snapshot.json" -w '%{http_code}' \
+        https://127.0.0.1:7029/api/snapshot)
+    assert_eq "$status" "200" "web reads the real snapshot"
+    grep -q '"event_cursor"' "$TMP/snapshot.json" \
+        || fail "web snapshot has no event cursor"
+    status=$(curl_web -b "$jar" -o "$TMP/connections.json" -w '%{http_code}' \
+        'https://127.0.0.1:7029/api/connections?limit=100')
+    assert_eq "$status" "200" "web connections page"
+    status=$(curl_web -b "$jar" -o "$TMP/events.html" -w '%{http_code}' \
+        https://127.0.0.1:7029/events)
+    assert_eq "$status" "200" "web events page"
+    grep -q 'id="events"' "$TMP/events.html" || fail "web events page has no feed"
 
     printf '%s\n' "$NEW_PASSWORD" | "$BIN" web user passwd \
         --username operator --password-stdin >/dev/null

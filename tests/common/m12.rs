@@ -13,8 +13,9 @@ use crate::common::m03::{self, RawClient};
 use crate::common::m06;
 use angara::web::{AccountEditor, Role, WebConfig, WebServer};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
+use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
 use crate::common::TempDir;
@@ -127,79 +128,252 @@ pub async fn start_web(text: &str) -> (WebServer, SocketAddr, WebConfig) {
 pub struct TestWriter {
     pub path: PathBuf,
     pub calls: Arc<AtomicUsize>,
+    snapshot_calls: Arc<AtomicUsize>,
+    subscriptions: Arc<AtomicUsize>,
+    snapshot: Arc<std::sync::RwLock<Value>>,
+    connections: Arc<std::sync::RwLock<Value>>,
+    events: broadcast::Sender<Value>,
+    stop: broadcast::Sender<()>,
     task: JoinHandle<()>,
 }
 
 impl Drop for TestWriter {
     fn drop(&mut self) {
+        let _ = self.stop.send(());
         self.task.abort();
     }
 }
 
 pub async fn start_writer(path: &Path, snapshot: Value, status: Value) -> TestWriter {
+    start_writer_with_connections(
+        path,
+        snapshot,
+        status,
+        json!({"connections": [], "offset": 0, "total": 0}),
+    )
+    .await
+}
+
+pub async fn start_writer_with_connections(
+    path: &Path,
+    snapshot: Value,
+    status: Value,
+    connections: Value,
+) -> TestWriter {
     let listener = UnixListener::bind(path).expect("bind fake writer");
     let calls = Arc::new(AtomicUsize::new(0));
+    let snapshot_calls = Arc::new(AtomicUsize::new(0));
+    let subscriptions = Arc::new(AtomicUsize::new(0));
+    let snapshot = Arc::new(std::sync::RwLock::new(snapshot));
+    let connections = Arc::new(std::sync::RwLock::new(connections));
+    let (events, _) = broadcast::channel(512);
+    let (stop, _) = broadcast::channel(8);
     let task_calls = Arc::clone(&calls);
+    let task_snapshot_calls = Arc::clone(&snapshot_calls);
+    let task_subscriptions = Arc::clone(&subscriptions);
+    let task_snapshot = Arc::clone(&snapshot);
+    let task_connections = Arc::clone(&connections);
+    let task_events = events.clone();
+    let task_stop = stop.clone();
     let task = tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
                 return;
             };
             task_calls.fetch_add(1, Ordering::SeqCst);
-            let snapshot = snapshot.clone();
-            let status = status.clone();
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(stream);
-                let mut line = String::new();
-                if tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    reader.read_line(&mut line),
-                )
-                .await
-                .is_err()
-                {
-                    return;
-                }
-                let request: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
-                let id = request.get("id").and_then(Value::as_u64).unwrap_or(1);
-                let result = match request.get("op").and_then(Value::as_str) {
-                    Some("snapshot") => Some(snapshot),
-                    Some("status") => Some(status),
-                    _ => None,
-                };
-                let response = match result {
-                    Some(result) => json!({
-                        "v": 1,
-                        "id": id,
-                        "ok": true,
-                        "result": result,
-                        "event_cursor": 7,
-                    }),
-                    None => json!({
-                        "v": 1,
-                        "id": id,
-                        "ok": false,
-                        "error": {"code": "invalid_request", "message": "unsupported op"},
-                        "event_cursor": 7,
-                    }),
-                };
-                let mut stream = reader.into_inner();
-                let bytes = serde_json::to_vec(&response).expect("encode fake response");
-                let _ = stream.write_all(&bytes).await;
-                let _ = stream.write_all(b"\n").await;
-                // A real writer keeps the connection open for the next
-                // request. The web client must not wait for EOF.
-                let mut byte = [0_u8; 1];
-                let _ =
-                    tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut byte))
-                        .await;
-            });
+            tokio::spawn(handle_connection(
+                stream,
+                status.clone(),
+                Arc::clone(&task_snapshot),
+                Arc::clone(&task_connections),
+                Arc::clone(&task_snapshot_calls),
+                Arc::clone(&task_subscriptions),
+                task_events.clone(),
+                task_stop.subscribe(),
+            ));
         }
     });
     TestWriter {
         path: path.to_path_buf(),
         calls,
+        snapshot_calls,
+        subscriptions,
+        snapshot,
+        connections,
+        events,
+        stop,
         task,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_connection(
+    stream: tokio::net::UnixStream,
+    status: Value,
+    snapshot: Arc<std::sync::RwLock<Value>>,
+    connections: Arc<std::sync::RwLock<Value>>,
+    snapshot_calls: Arc<AtomicUsize>,
+    subscriptions: Arc<AtomicUsize>,
+    events: broadcast::Sender<Value>,
+    mut stop: broadcast::Receiver<()>,
+) {
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    if tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        reader.read_line(&mut line),
+    )
+    .await
+    .is_err()
+    {
+        return;
+    }
+    let request: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+    let id = request.get("id").and_then(Value::as_u64).unwrap_or(1);
+    let op = request.get("op").and_then(Value::as_str).unwrap_or("");
+    let snapshot_value = snapshot
+        .read()
+        .map(|value| value.clone())
+        .unwrap_or(Value::Null);
+    let cursor = snapshot_value
+        .get("event_cursor")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if op == "subscribe" {
+        subscriptions.fetch_add(1, Ordering::SeqCst);
+        let response = json!({
+            "v": 1,
+            "id": id,
+            "ok": true,
+            "result": snapshot_value,
+            "event_cursor": cursor,
+        });
+        if write_json(&mut reader, &response).await.is_err() {
+            return;
+        }
+        let mut events = events.subscribe();
+        loop {
+            tokio::select! {
+                _ = stop.recv() => return,
+                message = events.recv() => match message {
+                    Ok(envelope) => {
+                        if write_json(&mut reader, &envelope).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return,
+                }
+            }
+        }
+    }
+    let result = match op {
+        "snapshot" => {
+            snapshot_calls.fetch_add(1, Ordering::SeqCst);
+            Some(snapshot_value)
+        }
+        "status" => Some(status),
+        "connections" => Some({
+            let base = connections
+                .read()
+                .map(|value| value.clone())
+                .unwrap_or(Value::Null);
+            let offset = request.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let limit = request.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
+            let mut page = base.clone();
+            if let Some(rows) = base.get("connections").and_then(Value::as_array) {
+                page["connections"] =
+                    Value::Array(rows.iter().skip(offset).take(limit).cloned().collect());
+                page["offset"] = json!(offset);
+                page["total"] = json!(rows.len());
+            }
+            page
+        }),
+        _ => None,
+    };
+    let response = match result {
+        Some(result) => json!({
+            "v": 1,
+            "id": id,
+            "ok": true,
+            "result": result,
+            "event_cursor": cursor,
+        }),
+        None => json!({
+            "v": 1,
+            "id": id,
+            "ok": false,
+            "error": {"code": "invalid_request", "message": "unsupported op"},
+            "event_cursor": cursor,
+        }),
+    };
+    let _ = write_json(&mut reader, &response).await;
+}
+
+async fn write_json(
+    reader: &mut BufReader<tokio::net::UnixStream>,
+    value: &Value,
+) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(value).map_err(std::io::Error::other)?;
+    let stream = reader.get_mut();
+    stream.write_all(&bytes).await?;
+    stream.write_all(b"\n").await?;
+    stream.flush().await
+}
+
+impl TestWriter {
+    pub fn emit(&self, envelope: Value) {
+        let _ = self.events.send(envelope);
+    }
+
+    pub fn emit_event(
+        &self,
+        cursor: u64,
+        kind: &str,
+        username: Option<&str>,
+        detail: Option<&str>,
+    ) {
+        let mut event = json!({
+            "cursor": cursor,
+            "kind": kind,
+            "at": "2026-11-29T10:00:00Z",
+            "generation": 42,
+        });
+        if let Some(username) = username {
+            event["username"] = Value::String(username.to_owned());
+        }
+        if let Some(detail) = detail {
+            event["detail"] = Value::String(detail.to_owned());
+        }
+        self.emit(json!({"v": 1, "event": event}));
+    }
+
+    pub fn emit_resync(&self, cursor: u64) {
+        self.emit(json!({"v": 1, "resync_cursor": cursor}));
+    }
+
+    pub fn set_snapshot(&self, value: Value) {
+        if let Ok(mut snapshot) = self.snapshot.write() {
+            *snapshot = value;
+        }
+    }
+
+    pub fn set_connections(&self, value: Value) {
+        if let Ok(mut connections) = self.connections.write() {
+            *connections = value;
+        }
+    }
+
+    pub fn disconnect_subscriptions(&self) {
+        let _ = self.stop.send(());
+    }
+
+    pub fn snapshot_calls(&self) -> usize {
+        self.snapshot_calls.load(Ordering::SeqCst)
+    }
+
+    pub fn subscriptions(&self) -> usize {
+        self.subscriptions.load(Ordering::SeqCst)
     }
 }
 
@@ -262,6 +436,26 @@ pub fn status_fixture() -> Value {
         "pool_leased": 0,
         "reload_busy": false,
         "last_reload": null
+    })
+}
+
+pub fn connections_fixture(total: usize) -> Value {
+    let rows = (1..=total)
+        .map(|id| {
+            json!({
+                "id": id,
+                "listener": "proxy",
+                "transport": "http",
+                "state": "http",
+                "duration_ms": 1000 + id,
+                "requests": 1
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "connections": rows,
+        "offset": 0,
+        "total": total,
     })
 }
 

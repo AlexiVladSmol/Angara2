@@ -7,8 +7,10 @@ pub mod accounts;
 pub mod cert;
 pub mod config;
 pub mod control;
+pub mod hub;
 pub mod server;
 pub mod session;
+pub mod upstream;
 
 pub use accounts::{AccountEditor, AccountError, AccountSet, Role};
 pub use config::{WebConfig, WebConfigError};

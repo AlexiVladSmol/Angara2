@@ -10,10 +10,11 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::Semaphore;
 
-use crate::control_protocol::{API_VERSION, ApiError, ErrorCode, Response};
+use crate::control_protocol::{API_VERSION, ApiError, ErrorCode, EventEnvelope, Response};
 
 const READ_TIMEOUT: Duration = Duration::from_secs(6);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const SUBSCRIPTION_READ_TIMEOUT: Duration = Duration::from_secs(3600);
 const MAX_LINE_BYTES: usize = 64 * 1024;
 
 /// A bounded, request-per-connection writer client.
@@ -21,6 +22,33 @@ pub struct ControlClient {
     socket: PathBuf,
     permits: Arc<Semaphore>,
     next_id: AtomicU64,
+}
+
+/// One live upstream writer subscription.
+pub struct Subscription {
+    reader: BufReader<UnixStream>,
+    /// Snapshot returned by the initial subscribe response.
+    pub snapshot: Value,
+    /// Event cursor at subscription start.
+    pub cursor: u64,
+}
+
+impl Subscription {
+    /// Reads the next event envelope, or `None` when the writer closed.
+    pub async fn next(&mut self) -> Result<Option<EventEnvelope>, ApiError> {
+        let Some(line) = read_line(&mut self.reader, SUBSCRIPTION_READ_TIMEOUT).await? else {
+            return Ok(None);
+        };
+        let envelope: EventEnvelope = serde_json::from_slice(&line)
+            .map_err(|_| ApiError::new(ErrorCode::Unavailable, "writer event is invalid"))?;
+        if envelope.v != API_VERSION {
+            return Err(ApiError::new(
+                ErrorCode::Unavailable,
+                "writer event version is not supported",
+            ));
+        }
+        Ok(Some(envelope))
+    }
 }
 
 impl ControlClient {
@@ -65,6 +93,63 @@ impl ControlClient {
         self.request("status", Value::Null).await
     }
 
+    /// Opens the single long-lived writer subscription. The caller is
+    /// responsible for enforcing the one-subscription budget.
+    pub async fn subscribe(&self, cursor: u64) -> Result<Subscription, ApiError> {
+        let mut stream = tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(&self.socket))
+            .await
+            .map_err(|_| ApiError::new(ErrorCode::Timeout, "writer connect timeout"))?
+            .map_err(|_| ApiError::new(ErrorCode::Unavailable, "writer is unavailable"))?;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let request = json!({
+            "v": API_VERSION,
+            "id": id,
+            "op": "subscribe",
+            "cursor": cursor,
+        });
+        let line = serde_json::to_string(&request)
+            .map_err(|_| ApiError::new(ErrorCode::Internal, "cannot encode web request"))?;
+        stream
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|_| ApiError::new(ErrorCode::Unavailable, "writer write failed"))?;
+        stream
+            .write_all(b"\n")
+            .await
+            .map_err(|_| ApiError::new(ErrorCode::Unavailable, "writer write failed"))?;
+        let mut reader = BufReader::new(stream);
+        let Some(response) = read_line(&mut reader, READ_TIMEOUT).await? else {
+            return Err(ApiError::new(
+                ErrorCode::Unavailable,
+                "writer closed the subscription",
+            ));
+        };
+        let response: Response = serde_json::from_slice(&response)
+            .map_err(|_| ApiError::new(ErrorCode::Unavailable, "writer response is invalid"))?;
+        if response.v != API_VERSION {
+            return Err(ApiError::new(
+                ErrorCode::Unavailable,
+                "writer protocol version is not supported",
+            ));
+        }
+        if !response.ok {
+            return Err(response.error.unwrap_or_else(|| {
+                ApiError::new(ErrorCode::Internal, "writer returned an error")
+            }));
+        }
+        let Some(snapshot) = response.result else {
+            return Err(ApiError::new(
+                ErrorCode::Internal,
+                "writer returned an empty snapshot",
+            ));
+        };
+        Ok(Subscription {
+            reader,
+            snapshot,
+            cursor: response.event_cursor,
+        })
+    }
+
     async fn exchange(&self, request: &Value) -> Result<Value, ApiError> {
         let mut stream = tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(&self.socket))
             .await
@@ -81,46 +166,12 @@ impl ControlClient {
             .await
             .map_err(|_| ApiError::new(ErrorCode::Unavailable, "writer write failed"))?;
         let mut reader = BufReader::new(stream);
-        let mut response = Vec::with_capacity(1024);
-        tokio::time::timeout(READ_TIMEOUT, async {
-            loop {
-                let (length, complete) = {
-                    let available = reader
-                        .fill_buf()
-                        .await
-                        .map_err(|_| ApiError::new(ErrorCode::Unavailable, "writer read failed"))?;
-                    if available.is_empty() {
-                        return Err(ApiError::new(
-                            ErrorCode::Unavailable,
-                            "writer closed the connection",
-                        ));
-                    }
-                    let newline = available.iter().position(|byte| *byte == b'\n');
-                    let length = newline.map_or(available.len(), |position| position + 1);
-                    if response.len() + length > MAX_LINE_BYTES {
-                        return Err(ApiError::new(
-                            ErrorCode::Unavailable,
-                            "writer response is too large",
-                        ));
-                    }
-                    response.extend_from_slice(&available[..length]);
-                    (length, newline.is_some())
-                };
-                reader.consume(length);
-                if complete {
-                    break;
-                }
-            }
-            Ok::<(), ApiError>(())
-        })
-        .await
-        .map_err(|_| ApiError::new(ErrorCode::Timeout, "writer response timeout"))??;
-        if response.is_empty() {
+        let Some(response) = read_line(&mut reader, READ_TIMEOUT).await? else {
             return Err(ApiError::new(
                 ErrorCode::Unavailable,
-                "writer response is invalid",
+                "writer closed the connection",
             ));
-        }
+        };
         let response: Response = serde_json::from_slice(&response)
             .map_err(|_| ApiError::new(ErrorCode::Unavailable, "writer response is invalid"))?;
         if response.v != API_VERSION {
@@ -137,4 +188,51 @@ impl ControlClient {
                 .unwrap_or_else(|| ApiError::new(ErrorCode::Internal, "writer returned an error")))
         }
     }
+}
+
+async fn read_line(
+    reader: &mut BufReader<UnixStream>,
+    timeout: Duration,
+) -> Result<Option<Vec<u8>>, ApiError> {
+    let mut line = Vec::with_capacity(1024);
+    let result = tokio::time::timeout(timeout, async {
+        loop {
+            let (length, complete) = {
+                let available = reader
+                    .fill_buf()
+                    .await
+                    .map_err(|_| ApiError::new(ErrorCode::Unavailable, "writer read failed"))?;
+                if available.is_empty() {
+                    return Ok(None);
+                }
+                let newline = available.iter().position(|byte| *byte == b'\n');
+                let length = newline.map_or(available.len(), |position| position + 1);
+                if line.len() + length > MAX_LINE_BYTES {
+                    return Err(ApiError::new(
+                        ErrorCode::Unavailable,
+                        "writer response is too large",
+                    ));
+                }
+                line.extend_from_slice(&available[..length]);
+                (length, newline.is_some())
+            };
+            reader.consume(length);
+            if complete {
+                return Ok(Some(()));
+            }
+        }
+    })
+    .await
+    .map_err(|_| ApiError::new(ErrorCode::Timeout, "writer response timeout"))??;
+    if result.is_none() {
+        return if line.is_empty() {
+            Ok(None)
+        } else {
+            Err(ApiError::new(
+                ErrorCode::Unavailable,
+                "writer closed a partial line",
+            ))
+        };
+    }
+    Ok(Some(line))
 }
