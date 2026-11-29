@@ -271,6 +271,16 @@ install_release_metadata() {
         printf 'error: release directory does not exist: %s\n' "$release" >&2
         return 1
     }
+    if [ -x "$release/install.sh" ] \
+        && grep -q -- '--ensure-web-runtime' "$release/install.sh"; then
+        "$release/install.sh" --ensure-web-runtime >/dev/null || {
+            printf 'error: cannot create the angara-web runtime from %s\n' "$release" >&2
+            return 1
+        }
+    else
+        printf 'warning: release %s has no angara-web runtime support; run the full install.sh before enabling angara-web.service\n' \
+            "$release" >&2
+    fi
     install -d -m 0755 "$UNIT_DIR" || {
         printf 'error: cannot create unit directory: %s\n' "$UNIT_DIR" >&2
         return 1

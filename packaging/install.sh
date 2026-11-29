@@ -24,6 +24,7 @@ CANDIDATE_ONLY=0
 NO_SYSTEMD=0
 NO_OWNER=0
 CHECK_SERVICE_USER=0
+ENSURE_WEB_RUNTIME=0
 SERVICE=angara.service
 CONTROL_SERVICE=angara-control.service
 WEB_SERVICE=angara-web.service
@@ -177,6 +178,8 @@ Options:
                            the active unit, helper, config or symlinks.
   --no-systemd             Do not call systemctl daemon-reload.
   --check-service-user     Validate an existing angara user/group and exit.
+  --ensure-web-runtime     Create/validate the angara-web user, groups and
+                           /etc/angara-web directories, then exit.
   -h, --help               Show this help.
 EOF
 }
@@ -199,10 +202,111 @@ while [ "$#" -gt 0 ]; do
         --no-systemd) NO_SYSTEMD=1; shift ;;
         --no-owner) NO_OWNER=1; shift ;;
         --check-service-user) CHECK_SERVICE_USER=1; shift ;;
+        --ensure-web-runtime) ENSURE_WEB_RUNTIME=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown argument: $1" ;;
     esac
 done
+
+# Validate the dedicated web UID.  It must not be root, must use a nologin
+# shell, and may only belong to its own group plus the two Angara groups whose
+# membership is required for the public writer socket and peer check.
+validate_web_service_user() {
+    local user_entry uid gid home shell group_entry group_gid members groups group_name
+    if getent passwd "$WEB_SERVICE_USER" >/dev/null 2>&1; then
+        user_entry=$(getent passwd "$WEB_SERVICE_USER")
+        uid=$(printf '%s\n' "$user_entry" | cut -d: -f3)
+        gid=$(printf '%s\n' "$user_entry" | cut -d: -f4)
+        home=$(printf '%s\n' "$user_entry" | cut -d: -f6)
+        shell=$(printf '%s\n' "$user_entry" | cut -d: -f7)
+        [ "$uid" -ne 0 ] || die "user $WEB_SERVICE_USER must not be UID 0"
+        case "$shell" in
+            */nologin|*/false) ;;
+            *) die "user $WEB_SERVICE_USER exists with an interactive shell ($shell); refusing to adopt it" ;;
+        esac
+        case "$home" in
+            /nonexistent|/var/lib/angara-web|/var/lib/angara-web/*) ;;
+            *) die "user $WEB_SERVICE_USER exists with unexpected home ($home); refusing to adopt it" ;;
+        esac
+        getent group "$WEB_SERVICE_USER" >/dev/null 2>&1 \
+            || die "user $WEB_SERVICE_USER has no matching $WEB_SERVICE_USER group"
+        group_entry=$(getent group "$WEB_SERVICE_USER")
+        group_gid=$(printf '%s\n' "$group_entry" | cut -d: -f3)
+        members=$(printf '%s\n' "$group_entry" | cut -d: -f4)
+        [ "$group_gid" -ne 0 ] \
+            || die "group $WEB_SERVICE_USER must not be GID 0"
+        [ "$gid" = "$group_gid" ] \
+            || die "user $WEB_SERVICE_USER primary GID $gid does not match group GID $group_gid"
+        [ -z "$members" ] \
+            || die "group $WEB_SERVICE_USER has unexpected members ($members); refusing to adopt it"
+        groups=$(id -nG "$WEB_SERVICE_USER" 2>/dev/null || true)
+        for group_name in $groups; do
+            case "$group_name" in
+                "$WEB_SERVICE_USER"|"$SERVICE_USER"|"$ADMIN_GROUP") ;;
+                *) die "user $WEB_SERVICE_USER has unexpected supplementary group $group_name; refusing to adopt it" ;;
+            esac
+        done
+    else
+        if getent group "$WEB_SERVICE_USER" >/dev/null 2>&1; then
+            group_entry=$(getent group "$WEB_SERVICE_USER")
+            group_gid=$(printf '%s\n' "$group_entry" | cut -d: -f3)
+            members=$(printf '%s\n' "$group_entry" | cut -d: -f4)
+            [ "$group_gid" -ne 0 ] \
+                || die "group $WEB_SERVICE_USER must not be GID 0"
+            [ -z "$members" ] \
+                || die "group $WEB_SERVICE_USER exists with members ($members); refusing to adopt it"
+        fi
+    fi
+}
+
+ensure_web_service_user() {
+    [ "$CANDIDATE_ONLY" -eq 0 ] || return 0
+    [ -z "$DESTDIR" ] || return 0
+    [ "$NO_OWNER" -eq 0 ] || return 0
+    validate_web_service_user
+    if ! getent passwd "$WEB_SERVICE_USER" >/dev/null 2>&1; then
+        if getent group "$WEB_SERVICE_USER" >/dev/null 2>&1; then
+            useradd --system --gid "$WEB_SERVICE_USER" --home-dir /nonexistent \
+                --shell /usr/sbin/nologin --no-create-home \
+                --groups "$SERVICE_USER,$ADMIN_GROUP" \
+                --comment "Angara web panel" "$WEB_SERVICE_USER"
+        else
+            useradd --system --user-group --home-dir /nonexistent \
+                --shell /usr/sbin/nologin --no-create-home \
+                --groups "$SERVICE_USER,$ADMIN_GROUP" \
+                --comment "Angara web panel" "$WEB_SERVICE_USER"
+        fi
+    else
+        local groups group_name
+        groups=$(id -nG "$WEB_SERVICE_USER" 2>/dev/null || true)
+        for group_name in "$SERVICE_USER" "$ADMIN_GROUP"; do
+            if ! printf '%s\n' "$groups" | tr ' ' '\n' | grep -qx "$group_name"; then
+                usermod -aG "$group_name" "$WEB_SERVICE_USER"
+            fi
+        done
+    fi
+    validate_web_service_user
+}
+
+if [ "$ENSURE_WEB_RUNTIME" -eq 1 ]; then
+    [ -z "$DESTDIR_INPUT" ] || die "--ensure-web-runtime does not support --destdir"
+    [ "$(id -u)" -eq 0 ] || die "--ensure-web-runtime requires root"
+    getent group "$SERVICE_USER" >/dev/null 2>&1 \
+        || die "group $SERVICE_USER is missing; install the proxy first"
+    getent group "$ADMIN_GROUP" >/dev/null 2>&1 \
+        || die "group $ADMIN_GROUP is missing; install the proxy first"
+    ensure_web_service_user
+    [ ! -L "$WEB_SYSCONFDIR" ] || die "$WEB_SYSCONFDIR must not be a symlink"
+    [ ! -e "$WEB_SYSCONFDIR" ] || [ -d "$WEB_SYSCONFDIR" ] \
+        || die "$WEB_SYSCONFDIR is not a directory"
+    [ ! -L "$WEB_SYSCONFDIR/tls" ] || die "$WEB_SYSCONFDIR/tls must not be a symlink"
+    install -d -m 0750 -o root -g "$WEB_SERVICE_USER" "$WEB_SYSCONFDIR"
+    install -d -m 0750 -o root -g "$WEB_SERVICE_USER" "$WEB_SYSCONFDIR/tls"
+    chown root:"$WEB_SERVICE_USER" "$WEB_SYSCONFDIR" "$WEB_SYSCONFDIR/tls"
+    chmod 0750 "$WEB_SYSCONFDIR" "$WEB_SYSCONFDIR/tls"
+    printf 'web_runtime=ready\n'
+    exit 0
+fi
 
 if [ "$CHECK_SERVICE_USER" -eq 1 ]; then
     validate_service_user
@@ -354,86 +458,6 @@ ensure_admin_group() {
         gid=$(getent group "$ADMIN_GROUP" | cut -d: -f3)
         [ "$gid" -ne 0 ] || die "group $ADMIN_GROUP must not be GID 0"
     fi
-}
-
-# Validate the dedicated web UID.  It must not be root, must use a nologin
-# shell, and may only belong to its own group plus the two Angara groups whose
-# membership is required for the public writer socket and peer check.
-validate_web_service_user() {
-    local user_entry uid gid home shell group_entry group_gid members groups group_name
-    if getent passwd "$WEB_SERVICE_USER" >/dev/null 2>&1; then
-        user_entry=$(getent passwd "$WEB_SERVICE_USER")
-        uid=$(printf '%s\n' "$user_entry" | cut -d: -f3)
-        gid=$(printf '%s\n' "$user_entry" | cut -d: -f4)
-        home=$(printf '%s\n' "$user_entry" | cut -d: -f6)
-        shell=$(printf '%s\n' "$user_entry" | cut -d: -f7)
-        [ "$uid" -ne 0 ] || die "user $WEB_SERVICE_USER must not be UID 0"
-        case "$shell" in
-            */nologin|*/false) ;;
-            *) die "user $WEB_SERVICE_USER exists with an interactive shell ($shell); refusing to adopt it" ;;
-        esac
-        case "$home" in
-            /nonexistent|/var/lib/angara-web|/var/lib/angara-web/*) ;;
-            *) die "user $WEB_SERVICE_USER exists with unexpected home ($home); refusing to adopt it" ;;
-        esac
-        getent group "$WEB_SERVICE_USER" >/dev/null 2>&1 \
-            || die "user $WEB_SERVICE_USER has no matching $WEB_SERVICE_USER group"
-        group_entry=$(getent group "$WEB_SERVICE_USER")
-        group_gid=$(printf '%s\n' "$group_entry" | cut -d: -f3)
-        members=$(printf '%s\n' "$group_entry" | cut -d: -f4)
-        [ "$group_gid" -ne 0 ] \
-            || die "group $WEB_SERVICE_USER must not be GID 0"
-        [ "$gid" = "$group_gid" ] \
-            || die "user $WEB_SERVICE_USER primary GID $gid does not match group GID $group_gid"
-        [ -z "$members" ] \
-            || die "group $WEB_SERVICE_USER has unexpected members ($members); refusing to adopt it"
-        groups=$(id -nG "$WEB_SERVICE_USER" 2>/dev/null || true)
-        for group_name in $groups; do
-            case "$group_name" in
-                "$WEB_SERVICE_USER"|"$SERVICE_USER"|"$ADMIN_GROUP") ;;
-                *) die "user $WEB_SERVICE_USER has unexpected supplementary group $group_name; refusing to adopt it" ;;
-            esac
-        done
-    else
-        if getent group "$WEB_SERVICE_USER" >/dev/null 2>&1; then
-            group_entry=$(getent group "$WEB_SERVICE_USER")
-            group_gid=$(printf '%s\n' "$group_entry" | cut -d: -f3)
-            members=$(printf '%s\n' "$group_entry" | cut -d: -f4)
-            [ "$group_gid" -ne 0 ] \
-                || die "group $WEB_SERVICE_USER must not be GID 0"
-            [ -z "$members" ] \
-                || die "group $WEB_SERVICE_USER exists with members ($members); refusing to adopt it"
-        fi
-    fi
-}
-
-ensure_web_service_user() {
-    [ "$CANDIDATE_ONLY" -eq 0 ] || return 0
-    [ -z "$DESTDIR" ] || return 0
-    [ "$NO_OWNER" -eq 0 ] || return 0
-    validate_web_service_user
-    if ! getent passwd "$WEB_SERVICE_USER" >/dev/null 2>&1; then
-        if getent group "$WEB_SERVICE_USER" >/dev/null 2>&1; then
-            useradd --system --gid "$WEB_SERVICE_USER" --home-dir /nonexistent \
-                --shell /usr/sbin/nologin --no-create-home \
-                --groups "$SERVICE_USER,$ADMIN_GROUP" \
-                --comment "Angara web panel" "$WEB_SERVICE_USER"
-        else
-            useradd --system --user-group --home-dir /nonexistent \
-                --shell /usr/sbin/nologin --no-create-home \
-                --groups "$SERVICE_USER,$ADMIN_GROUP" \
-                --comment "Angara web panel" "$WEB_SERVICE_USER"
-        fi
-    else
-        local groups group_name
-        groups=$(id -nG "$WEB_SERVICE_USER" 2>/dev/null || true)
-        for group_name in "$SERVICE_USER" "$ADMIN_GROUP"; do
-            if ! printf '%s\n' "$groups" | tr ' ' '\n' | grep -qx "$group_name"; then
-                usermod -aG "$group_name" "$WEB_SERVICE_USER"
-            fi
-        done
-    fi
-    validate_web_service_user
 }
 
 install_managed_unit() {

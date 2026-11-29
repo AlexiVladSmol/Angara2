@@ -1062,53 +1062,164 @@ fn limiter_key(username: &str) -> String {
         .collect()
 }
 
-fn project_snapshot(mut value: Value, role: Role) -> Value {
+fn project_snapshot(value: Value, role: Role) -> Value {
     if role == Role::Admin {
         return value;
     }
-    if let Some(object) = value.as_object_mut() {
-        object.remove("instance_id");
-        object.remove("config_path");
-        object.remove("users_path");
-        object.remove("writable");
-        if let Some(access) = object.get_mut("access").and_then(Value::as_object_mut) {
-            access.remove("source_allow");
-        }
-        if let Some(routing) = object.get_mut("routing").and_then(Value::as_object_mut) {
-            routing.remove("default_parent");
-        }
-        if let Some(status) = object.get_mut("status").and_then(Value::as_object_mut) {
-            project_status_object(status);
-        }
+    let mut projected = allow_fields(
+        &value,
+        &[
+            "api_version",
+            "generation",
+            "config_version",
+            "users_version",
+            "event_cursor",
+            "status",
+            "access",
+            "routing",
+            "counters",
+            "user_count",
+            "block_count",
+            "connection_count",
+            "limits",
+        ],
+    );
+    let Some(object) = projected.as_object_mut() else {
+        return projected;
+    };
+    if let Some(status) = value.get("status") {
+        object.insert("status".to_owned(), project_status_value(status));
     }
-    value
+    if let Some(access) = value.get("access") {
+        object.insert(
+            "access".to_owned(),
+            allow_fields(access, &["rule_count", "ip_rule_count", "ip_default"]),
+        );
+    }
+    if let Some(routing) = value.get("routing") {
+        object.insert(
+            "routing".to_owned(),
+            allow_fields(routing, &["default_egress", "rule_count"]),
+        );
+    }
+    if let Some(counters) = value.get("counters") {
+        object.insert(
+            "counters".to_owned(),
+            allow_fields(
+                counters,
+                &[
+                    "tcp_accepted",
+                    "tcp_rejected",
+                    "http_completed",
+                    "http_cancelled",
+                    "http_4xx",
+                    "http_5xx",
+                    "connect_completed",
+                    "connect_error",
+                    "auth_ok",
+                    "auth_invalid",
+                    "dns_error",
+                    "reload_applied",
+                    "reload_rejected",
+                    "cache_hit",
+                    "cache_miss",
+                    "log_dropped",
+                ],
+            ),
+        );
+    }
+    if let Some(limits) = value.get("limits") {
+        object.insert(
+            "limits".to_owned(),
+            allow_fields(
+                limits,
+                &[
+                    "max_line_bytes",
+                    "max_page",
+                    "max_clients",
+                    "max_subscribers",
+                    "event_ring",
+                    "subscriber_queue",
+                ],
+            ),
+        );
+    }
+    projected
 }
 
-fn project_status(mut value: Value, role: Role) -> Value {
+fn project_status(value: Value, role: Role) -> Value {
     if role == Role::Admin {
-        return value;
+        value
+    } else {
+        project_status_value(&value)
     }
-    if let Some(object) = value.as_object_mut() {
-        project_status_object(object);
-    }
-    value
 }
 
-fn project_status_object(object: &mut Map<String, Value>) {
-    if let Some(listeners) = object.get_mut("listeners").and_then(Value::as_array_mut) {
-        for listener in listeners {
-            if let Some(listener) = listener.as_object_mut() {
-                listener.remove("bind");
+fn project_status_value(value: &Value) -> Value {
+    let mut projected = allow_fields(
+        value,
+        &[
+            "lifecycle",
+            "generation",
+            "config_version",
+            "users_version",
+            "live_generations",
+            "uptime_ms",
+            "worker_threads",
+            "listeners",
+            "egress",
+            "max_client_connections",
+            "max_connections",
+            "client_active",
+            "outbound_active",
+            "tls_active",
+            "connect_active",
+            "auth_active",
+            "dns_active",
+            "pool_idle",
+            "pool_leased",
+            "reload_busy",
+            "last_reload",
+        ],
+    );
+    let Some(object) = projected.as_object_mut() else {
+        return projected;
+    };
+    if let Some(listeners) = value.get("listeners").and_then(Value::as_array) {
+        object.insert(
+            "listeners".to_owned(),
+            Value::Array(
+                listeners
+                    .iter()
+                    .map(|listener| allow_fields(listener, &["id", "transport"]))
+                    .collect(),
+            ),
+        );
+    }
+    if let Some(egress) = value.get("egress").and_then(Value::as_array) {
+        object.insert(
+            "egress".to_owned(),
+            Value::Array(
+                egress
+                    .iter()
+                    .map(|entry| allow_fields(entry, &["id", "mode"]))
+                    .collect(),
+            ),
+        );
+    }
+    projected
+}
+
+fn allow_fields(value: &Value, fields: &[&str]) -> Value {
+    let mut projected = Map::new();
+    if let Some(object) = value.as_object() {
+        for field in fields {
+            if let Some(value) = object.get(*field) {
+                projected.insert((*field).to_owned(), value.clone());
             }
         }
     }
-    if let Some(egress) = object.get_mut("egress").and_then(Value::as_array_mut) {
-        for entry in egress {
-            if let Some(entry) = entry.as_object_mut() {
-                entry.remove("bind_ip");
-            }
-        }
-    }
+    Value::Object(projected)
 }
 
 struct LoginLimiter {

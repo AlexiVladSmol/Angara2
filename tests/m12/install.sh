@@ -23,6 +23,10 @@ TOP=$(find "$TMP/root" -mindepth 1 -maxdepth 1 -type d -printf '%p\n')
 UNIT="$TOP/systemd/angara-web.service"
 [ -f "$UNIT" ] || fail "archive has no angara-web.service"
 grep -q '^# Managed by Angara package' "$UNIT" || fail "web unit is not managed"
+grep -q -- '--ensure-web-runtime' "$TOP/install.sh" \
+    || fail "installer has no web runtime activation path"
+grep -q -- '--ensure-web-runtime' "$TOP/angaractl" \
+    || fail "angaractl does not use the web runtime activation path"
 grep -q '^User=angara-web$' "$UNIT" || fail "web unit has no dedicated user"
 grep -q '^InaccessiblePaths=/etc/angara$' "$UNIT" || fail "web unit does not hide /etc/angara"
 grep -q '^WantedBy=multi-user.target$' "$UNIT" || fail "web unit has no install target"

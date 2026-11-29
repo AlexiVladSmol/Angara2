@@ -13,7 +13,7 @@ use crate::common::m03::{self, RawClient};
 use crate::common::m06;
 use angara::web::{AccountEditor, Role, WebConfig, WebServer};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::task::JoinHandle;
 
@@ -187,7 +187,12 @@ pub async fn start_writer(path: &Path, snapshot: Value, status: Value) -> TestWr
                 let bytes = serde_json::to_vec(&response).expect("encode fake response");
                 let _ = stream.write_all(&bytes).await;
                 let _ = stream.write_all(b"\n").await;
-                let _ = stream.shutdown().await;
+                // A real writer keeps the connection open for the next
+                // request. The web client must not wait for EOF.
+                let mut byte = [0_u8; 1];
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut byte))
+                        .await;
             });
         }
     });
@@ -240,7 +245,7 @@ pub fn status_fixture() -> Value {
         "uptime_ms": 1000,
         "worker_threads": 2,
         "listeners": [
-            {"id": "proxy", "transport": "http", "bind": "127.0.0.1:3128"}
+            {"id": "proxy", "transport": "http", "bind": "127.0.0.1:3128", "auth": "basic"}
         ],
         "egress": [
             {"id": "direct", "mode": "system", "bind_ip": "192.0.2.10"}

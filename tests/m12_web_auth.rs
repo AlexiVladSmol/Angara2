@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -153,6 +154,14 @@ async fn m12_web_auth02_login_roles_cookie_csrf_and_logout() {
     assert!(text.contains("hidden-instance"));
     assert!(text.contains("hidden-parent"));
 
+    let status = m12::get(&mut client, &host, "/api/status", &[("Cookie", &session)]).await;
+    assert_eq!(status.head.status, 200);
+    let status_value: Value = serde_json::from_slice(&status.body).expect("status JSON");
+    assert_eq!(
+        status_value.get("generation").and_then(Value::as_u64),
+        Some(42)
+    );
+
     // Observer projection removes hidden fields from JSON.
     let mut observer = m12::tls_client(address, &pki.ca).await;
     let observer_login = m12::login(&mut observer, &host, &origin, "observer", password).await;
@@ -170,10 +179,101 @@ async fn m12_web_auth02_login_roles_cookie_csrf_and_logout() {
     assert!(value.get("config_path").is_none());
     assert!(value.get("users_path").is_none());
     assert!(value.get("writable").is_none());
+    let top_level: BTreeSet<&str> = value
+        .as_object()
+        .expect("snapshot object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let expected: BTreeSet<&str> = [
+        "api_version",
+        "generation",
+        "config_version",
+        "users_version",
+        "event_cursor",
+        "status",
+        "access",
+        "routing",
+        "counters",
+        "user_count",
+        "block_count",
+        "connection_count",
+        "limits",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(top_level, expected);
+    let status_keys: BTreeSet<&str> = value["status"]
+        .as_object()
+        .expect("status object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let expected_status: BTreeSet<&str> = [
+        "lifecycle",
+        "generation",
+        "config_version",
+        "users_version",
+        "live_generations",
+        "uptime_ms",
+        "worker_threads",
+        "listeners",
+        "egress",
+        "max_client_connections",
+        "max_connections",
+        "client_active",
+        "outbound_active",
+        "tls_active",
+        "connect_active",
+        "auth_active",
+        "dns_active",
+        "pool_idle",
+        "pool_leased",
+        "reload_busy",
+        "last_reload",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(status_keys, expected_status);
     assert!(value["access"].get("source_allow").is_none());
     assert!(value["routing"].get("default_parent").is_none());
+    let listener_keys: BTreeSet<&str> = value["status"]["listeners"][0]
+        .as_object()
+        .expect("listener object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        listener_keys,
+        ["id", "transport"].into_iter().collect::<BTreeSet<_>>()
+    );
     assert!(value["status"]["listeners"][0].get("bind").is_none());
+    assert!(value["status"]["listeners"][0].get("auth").is_none());
+    let egress_keys: BTreeSet<&str> = value["status"]["egress"][0]
+        .as_object()
+        .expect("egress object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        egress_keys,
+        ["id", "mode"].into_iter().collect::<BTreeSet<_>>()
+    );
     assert!(value["status"]["egress"][0].get("bind_ip").is_none());
+
+    let observer_status = m12::get(
+        &mut observer,
+        &host,
+        "/api/status",
+        &[("Cookie", &observer_cookie)],
+    )
+    .await;
+    assert_eq!(observer_status.head.status, 200);
+    let observer_status: Value =
+        serde_json::from_slice(&observer_status.body).expect("status JSON");
+    assert!(observer_status.get("listeners").is_some());
+    assert!(observer_status["listeners"][0].get("bind").is_none());
+    assert!(observer_status["egress"][0].get("bind_ip").is_none());
 
     let logout = m12::post(
         &mut client,

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::Semaphore;
 
@@ -80,17 +80,42 @@ impl ControlClient {
             .write_all(b"\n")
             .await
             .map_err(|_| ApiError::new(ErrorCode::Unavailable, "writer write failed"))?;
+        let mut reader = BufReader::new(stream);
         let mut response = Vec::with_capacity(1024);
-        tokio::time::timeout(
-            READ_TIMEOUT,
-            (&mut stream)
-                .take(MAX_LINE_BYTES as u64 + 1)
-                .read_to_end(&mut response),
-        )
+        tokio::time::timeout(READ_TIMEOUT, async {
+            loop {
+                let (length, complete) = {
+                    let available = reader
+                        .fill_buf()
+                        .await
+                        .map_err(|_| ApiError::new(ErrorCode::Unavailable, "writer read failed"))?;
+                    if available.is_empty() {
+                        return Err(ApiError::new(
+                            ErrorCode::Unavailable,
+                            "writer closed the connection",
+                        ));
+                    }
+                    let newline = available.iter().position(|byte| *byte == b'\n');
+                    let length = newline.map_or(available.len(), |position| position + 1);
+                    if response.len() + length > MAX_LINE_BYTES {
+                        return Err(ApiError::new(
+                            ErrorCode::Unavailable,
+                            "writer response is too large",
+                        ));
+                    }
+                    response.extend_from_slice(&available[..length]);
+                    (length, newline.is_some())
+                };
+                reader.consume(length);
+                if complete {
+                    break;
+                }
+            }
+            Ok::<(), ApiError>(())
+        })
         .await
-        .map_err(|_| ApiError::new(ErrorCode::Timeout, "writer response timeout"))?
-        .map_err(|_| ApiError::new(ErrorCode::Unavailable, "writer read failed"))?;
-        if response.is_empty() || response.len() > MAX_LINE_BYTES || !response.ends_with(b"\n") {
+        .map_err(|_| ApiError::new(ErrorCode::Timeout, "writer response timeout"))??;
+        if response.is_empty() {
             return Err(ApiError::new(
                 ErrorCode::Unavailable,
                 "writer response is invalid",

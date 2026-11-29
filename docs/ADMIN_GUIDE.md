@@ -799,13 +799,20 @@ sudo -u nobody test -r /run/angara/control.sock && echo unexpected
 `/etc/angara-web` и `/etc/angara-web/tls` (`0750 root:angara-web`) и unit
 `angara-web.service`. Служба не включается и не запускается автоматически.
 Повторная установка сохраняет конфигурацию, TLS, учётки и состояние
-`enabled`.
+`enabled`. `angaractl install/upgrade/activate/recover` вызывает
+`install.sh --ensure-web-runtime` и создаёт эти пользователя и каталоги на
+пути активации; архив M12 без такой поддержки требует полного `install.sh`
+до включения web.
 
 IP и порт задаются в `/etc/angara-web/web.toml` (`0640
 root:angara-web`); по умолчанию `127.0.0.1:7029`. Допустим назначенный
 системе IPv4/IPv6-адрес; wildcard `0.0.0.0`/`::` и порт ниже 1024
 отклоняются. Адрес не из loopback доступен из сети; ограничение firewall —
 ответственность администратора. Посмотреть адреса: `ip -br addr`.
+
+При bind не из loopback любой, кто видит порт, может временно закрыть вход
+для всех: лимит 20 неудачных попыток в минуту действует на всю службу.
+Ограничивайте доступ firewall и не публикуйте панель в интернет.
 
 ```toml
 schema_version = 1

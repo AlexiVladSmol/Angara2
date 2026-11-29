@@ -157,12 +157,15 @@ check_unit_isolation() {
 }
 
 check_web_user_isolation() {
-    local output
-    output=$(systemd-run --quiet --wait --pipe --collect \
-        -p User="$WEB_USER" -p Group="$WEB_USER" \
-        -p InaccessiblePaths=/etc/angara -p ProtectSystem=strict -p PrivateTmp=yes \
-        /bin/sh -c 'if test -r /etc/angara/angara.toml; then echo readable; else echo blocked; fi')
-    assert_eq "$output" "blocked" "web UID read of /etc/angara through InaccessiblePaths"
+    local pid
+    pid=$(systemctl show -p MainPID --value "$UNIT")
+    [ -n "$pid" ] && [ "$pid" != "0" ] || fail "web service has no MainPID"
+    if nsenter -t "$pid" -m -- runuser -u "$WEB_USER" -- \
+        test -r /etc/angara/angara.toml; then
+        fail "running web service can read /etc/angara"
+    fi
+    nsenter -t "$pid" -m -- runuser -u "$WEB_USER" -- test -r "$ACCOUNTS" \
+        || fail "running web service cannot read its accounts file"
     runuser -u "$WEB_USER" -- python3 - "$PRIVATE" <<'PY'
 import socket
 import sys
@@ -175,8 +178,6 @@ except PermissionError:
 print("connected")
 raise SystemExit(1)
 PY
-    runuser -u "$WEB_USER" -- test -r "$ACCOUNTS" \
-        || fail "web UID cannot read its accounts file"
 }
 
 login_web() {
@@ -213,6 +214,12 @@ check_login_and_rotation() {
     grep -q '"username":"operator"' "$TMP/session.json" \
         || fail "session JSON does not name the web login"
 
+    status=$(curl_web -b "$jar" -o "$TMP/status.json" -w '%{http_code}' \
+        https://127.0.0.1:7029/api/status)
+    assert_eq "$status" "200" "web reads the real writer status"
+    grep -q '"generation"' "$TMP/status.json" \
+        || fail "web status has no writer generation"
+
     printf '%s\n' "$NEW_PASSWORD" | "$BIN" web user passwd \
         --username operator --password-stdin >/dev/null
     for _ in $(seq 1 100); do
@@ -233,6 +240,13 @@ check_login_and_rotation() {
 check_staging_state
 [ -d "$WEB_DIR" ] || install -d -m 0750 -o root -g "$WEB_USER" "$WEB_DIR"
 [ -d "$TLS_DIR" ] || install -d -m 0750 -o root -g "$WEB_USER" "$TLS_DIR"
+
+# The activation path used by angaractl creates the web user and directories.
+RELEASE_INSTALL=$(readlink -f /opt/angara/current)/install.sh
+[ -x "$RELEASE_INSTALL" ] || fail "installed release has no executable install.sh"
+"$RELEASE_INSTALL" --ensure-web-runtime | grep -qx 'web_runtime=ready' \
+    || fail "install.sh --ensure-web-runtime did not report readiness"
+getent passwd "$WEB_USER" >/dev/null || fail "ensure-web-runtime did not create the web user"
 
 # The proxy and writer are independent of the disabled web unit.
 systemctl reset-failed angara.service angara-control.service >/dev/null 2>&1 || true
