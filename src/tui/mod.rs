@@ -8,6 +8,8 @@ pub mod view;
 pub mod viewmodel;
 
 use std::io;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::mpsc::SyncSender;
 
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -19,18 +21,102 @@ use crate::control_protocol::{
 use client::{Client, Command, Update};
 use viewmodel::{FormKind, Pending, Screen, ViewModel};
 
+const SIGNAL_HUP: i32 = 1;
+const SIGNAL_QUIT: i32 = 3;
+const SIGNAL_TERM: i32 = 15;
+
+static TERMINATION_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
 /// Runs the TUI until the operator quits or the terminal is lost.
-pub fn run(socket: &std::path::Path) -> io::Result<()> {
+///
+/// Returns `0` for a normal quit, or `128 + signal` when the process was
+/// asked to terminate with `SIGHUP`, `SIGQUIT` or `SIGTERM`.
+pub fn run(socket: &std::path::Path) -> io::Result<u8> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "tui requires an interactive terminal",
         ));
     }
+    install_signal_handlers()?;
     let mut terminal = ratatui::init();
     let result = run_terminal(&mut terminal, socket);
     ratatui::restore();
-    result
+    let signal = TERMINATION_SIGNAL.swap(0, Ordering::SeqCst);
+    exit_code(signal, result)
+}
+
+fn exit_code(signal: i32, result: io::Result<()>) -> io::Result<u8> {
+    if signal != 0 {
+        Ok((128 + signal) as u8)
+    } else {
+        result?;
+        Ok(0)
+    }
+}
+
+fn install_signal_handlers() -> io::Result<()> {
+    let (ready, wait) = std::sync::mpsc::sync_channel(1);
+    let fallback = ready.clone();
+    std::thread::Builder::new()
+        .name("angara-tui-signals".to_owned())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    let _ = fallback.try_send(Err(error));
+                    return;
+                }
+            };
+            if let Err(error) = runtime.block_on(wait_for_signal(ready)) {
+                let _ = fallback.try_send(Err(error));
+            }
+        })
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("cannot start the TUI signal handler: {error}"),
+            )
+        })?;
+    match wait.recv() {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "TUI signal handler exited before initialization",
+        )),
+    }
+}
+
+async fn wait_for_signal(ready: SyncSender<io::Result<()>>) -> io::Result<()> {
+    let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    let mut quit = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::quit())?;
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    ready
+        .send(Ok(()))
+        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "TUI signal receiver is gone"))?;
+    let signal = tokio::select! {
+        _ = hup.recv() => SIGNAL_HUP,
+        _ = quit.recv() => SIGNAL_QUIT,
+        _ = terminate.recv() => SIGNAL_TERM,
+    };
+    TERMINATION_SIGNAL.store(signal, Ordering::SeqCst);
+    let second = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::select! {
+            _ = hup.recv() => SIGNAL_HUP,
+            _ = quit.recv() => SIGNAL_QUIT,
+            _ = terminate.recv() => SIGNAL_TERM,
+        }
+    })
+    .await;
+    let code = match second {
+        Ok(signal) => signal,
+        Err(_) => signal,
+    };
+    std::process::exit(128 + code)
 }
 
 use std::io::IsTerminal;
@@ -41,6 +127,9 @@ fn run_terminal(terminal: &mut DefaultTerminal, socket: &std::path::Path) -> io:
     model.set_connected(false);
     client.send(model.refresh_all_command());
     loop {
+        if TERMINATION_SIGNAL.load(Ordering::SeqCst) != 0 {
+            return Ok(());
+        }
         while let Some(update) = client.try_update() {
             apply_update(&mut model, update, &client);
         }
@@ -48,26 +137,29 @@ fn run_terminal(terminal: &mut DefaultTerminal, socket: &std::path::Path) -> io:
             return Ok(());
         }
         terminal.draw(|frame| view::draw(frame, &model))?;
-        if event::poll(std::time::Duration::from_millis(100))? {
-            match event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => {
+        match event::poll(std::time::Duration::from_millis(100)) {
+            Ok(true) => match event::read() {
+                Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
                     handle_key(&mut model, key, &client);
                 }
-                Event::Resize(_, _) => {}
-                _ => {}
-            }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            },
+            Ok(false) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
         }
     }
 }
 
 fn apply_update(model: &mut ViewModel, update: Update, client: &Client) {
+    let refresh_all = update_requires_refresh_all(&update);
     match update {
         Update::Connected => model.set_connected(true),
         Update::Disconnected(message) => model.set_connected_error(message),
-        Update::Snapshot(snapshot) => {
-            model.apply_snapshot(snapshot);
-            client.send(model.refresh_all_command());
-        }
+        Update::Snapshot(snapshot) => model.apply_snapshot(snapshot),
+        Update::RefreshSnapshot(snapshot) => model.apply_refresh_snapshot(snapshot),
         Update::Status(status) => model.apply_status(status),
         Update::Connections(page) => model.apply_connections(page),
         Update::Users(page) => model.apply_users(page),
@@ -118,6 +210,13 @@ fn apply_update(model: &mut ViewModel, update: Update, client: &Client) {
             client.send(Command::RefreshConfig);
         }
     }
+    if refresh_all {
+        client.send(model.refresh_all_command());
+    }
+}
+
+pub(crate) fn update_requires_refresh_all(update: &Update) -> bool {
+    matches!(update, Update::Snapshot(_))
 }
 
 fn handle_key(model: &mut ViewModel, key: KeyEvent, client: &Client) {
@@ -601,4 +700,19 @@ fn _protocol_types(
     _: &WriteOutcome,
     _: &ReloadOutcome,
 ) {
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signal_code_wins_over_normal_and_error_results() {
+        assert_eq!(exit_code(0, Ok(())).unwrap(), 0);
+        assert_eq!(exit_code(SIGNAL_TERM, Ok(())).unwrap(), 143);
+        let error = io::Error::other("terminal closed");
+        assert_eq!(exit_code(SIGNAL_HUP, Err(error)).unwrap(), 129);
+        let error = io::Error::other("terminal closed");
+        assert!(exit_code(0, Err(error)).is_err());
+    }
 }

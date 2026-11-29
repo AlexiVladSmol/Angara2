@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # M11 acceptance: installed angara-control.service, peer rights, atomic writes,
-# crash restart and explicit restart/stop.
+# crash restart, failed recovery and explicit restart/stop.
 set -euo pipefail
 source "$(dirname -- "$0")/../m08/common.sh"
 
 require_root
 BIN=${M08_BIN:-/usr/local/bin/angara}
+ANGARACTL=${ANGARACTL:-/usr/local/sbin/angaractl}
 CLIENT="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/control_client.py"
 CONTROL_SERVICE=angara-control.service
+CONTROL_WANTS=/etc/systemd/system/angara.service.wants/$CONTROL_SERVICE
+CONTROL_OLD_WANTS=/etc/systemd/system/multi-user.target.wants/$CONTROL_SERVICE
 PUBLIC=/run/angara/control.sock
 PRIVATE=/run/angara/control-read.sock
 READER=m11-reader
@@ -30,6 +33,7 @@ journal_dump() {
 cleanup() {
     [ -z "$ORIGIN_PID" ] || kill "$ORIGIN_PID" 2>/dev/null || true
     systemctl stop "$CONTROL_SERVICE" angara.service 2>/dev/null || true
+    systemctl disable "$CONTROL_SERVICE" >/dev/null 2>&1 || true
     userdel "$READER" >/dev/null 2>&1 || true
     userdel "$ADMIN" >/dev/null 2>&1 || true
     rm -f "$CLIENT_TMP"
@@ -65,6 +69,67 @@ wait_both_active() {
         sleep 0.1
     done
     fail_control "angara.service and $CONTROL_SERVICE did not become active"
+}
+
+assert_control_enabled_link() {
+    assert_eq "$(systemctl is-enabled "$CONTROL_SERVICE" 2>/dev/null || true)" \
+        "enabled" "control writer enabled state"
+    [ -L "$CONTROL_WANTS" ] \
+        || fail_control "missing $CONTROL_WANTS"
+    [ ! -L "$CONTROL_OLD_WANTS" ] \
+        || fail_control "stale $CONTROL_OLD_WANTS"
+}
+
+trigger_proxy_failure() {
+    local attempt pid state newpid
+    systemctl reset-failed angara.service "$CONTROL_SERVICE" >/dev/null 2>&1 || true
+    for attempt in 1 2 3 4; do
+        pid=$(systemctl show -p MainPID --value angara.service)
+        [ -n "$pid" ] && [ "$pid" != "0" ] \
+            || fail_control "proxy has no MainPID before kill $attempt"
+        kill -9 "$pid"
+        state=
+        newpid=
+        for _ in $(seq 1 150); do
+            state=$(systemctl show -p ActiveState --value angara.service)
+            newpid=$(systemctl show -p MainPID --value angara.service)
+            if [ "$state" = "failed" ]; then
+                break
+            fi
+            if [ "$state" = "active" ] && [ -n "$newpid" ] && [ "$newpid" != "0" ] \
+                && [ "$newpid" != "$pid" ]; then
+                break
+            fi
+            sleep 0.1
+        done
+        log "M11 failure kill $attempt: state=$state pid=$newpid"
+        if [ "$state" = "failed" ]; then
+            break
+        fi
+    done
+    [ "$(systemctl show -p ActiveState --value angara.service)" = "failed" ] \
+        || fail_control "angara.service did not reach failed"
+    log "M11 failed proxy state:"
+    systemctl show -p ActiveState -p SubState -p Result angara.service
+    log "M11 failed writer state:"
+    systemctl show -p ActiveState -p SubState -p Result "$CONTROL_SERVICE"
+    log "M11 start-limit text:"
+    journalctl -u angara.service --since "$START_TIME" -o cat --no-pager 2>/dev/null \
+        | grep -F 'Start request repeated too quickly.' | tail -n 1 || true
+}
+
+set_block_applied() {
+    local version response
+    version=$(call_as "$ADMIN" config | json_field result.disk_users_version)
+    response=$(call_as "$ADMIN" block.set \
+        "{\"username\":\"$NEW_USER\",\"permanent\":true,\"expected_version\":\"$version\"}")
+    assert_eq "$(printf '%s' "$response" | json_field result.state)" \
+        "applied" "block.set after writer recovery"
+    version=$(call_as "$ADMIN" config | json_field result.disk_users_version)
+    response=$(call_as "$ADMIN" block.clear \
+        "{\"username\":\"$NEW_USER\",\"expected_version\":\"$version\"}")
+    assert_eq "$(printf '%s' "$response" | json_field result.state)" \
+        "applied" "block.clear after writer recovery"
 }
 
 wait_snapshot() {
@@ -114,6 +179,7 @@ write_config() {
 }
 
 [ -x "$BIN" ] || fail_control "installed binary is missing: $BIN"
+[ -x "$ANGARACTL" ] || fail_control "installed angaractl is missing: $ANGARACTL"
 [ -f "$CLIENT" ] || fail_control "control client is missing: $CLIENT"
 install -m 0755 "$CLIENT" "$CLIENT_TMP"
 CLIENT=$CLIENT_TMP
@@ -184,6 +250,48 @@ install -m 0640 -o root -g angara "$TMP/users.toml" /etc/angara/users.toml
 write_config "$TMP/angara.toml"
 runuser -u angara -- "$BIN" check --config /etc/angara/angara.toml >/dev/null \
     || fail_control "installed config does not pass check as angara"
+CURRENT_ID=$(basename "$(readlink -f /opt/angara/current)")
+
+log "M11 setup: writer enablement and reenable migration"
+systemctl enable "$CONTROL_SERVICE" >/dev/null
+assert_control_enabled_link
+
+# Simulate an upgraded host with the old multi-user.target link and a changed
+# writer unit.  angaractl activate must move the enabled link to the new
+# angara.service.wants directory.
+systemctl disable "$CONTROL_SERVICE" >/dev/null 2>&1 || true
+mkdir -p "$(dirname "$CONTROL_OLD_WANTS")"
+ln -sfn "/etc/systemd/system/$CONTROL_SERVICE" "$CONTROL_OLD_WANTS"
+assert_eq "$(systemctl is-enabled "$CONTROL_SERVICE" 2>/dev/null || true)" \
+    "enabled" "old-style writer enable state"
+printf '\n# old writer unit marker\n' >>"/etc/systemd/system/$CONTROL_SERVICE"
+systemctl daemon-reload
+if ! "$ANGARACTL" activate --candidate "$CURRENT_ID" --confirm --no-probe \
+        >"$TMP/reenable-enabled.log" 2>&1; then
+    cat "$TMP/reenable-enabled.log" >&2
+    fail_control "angaractl activate failed for an enabled writer"
+fi
+assert_control_enabled_link
+
+# A disabled writer must stay disabled and must not acquire either link.
+systemctl disable "$CONTROL_SERVICE" >/dev/null 2>&1 || true
+printf '\n# disabled writer unit marker\n' >>"/etc/systemd/system/$CONTROL_SERVICE"
+systemctl daemon-reload
+if ! "$ANGARACTL" activate --candidate "$CURRENT_ID" --confirm --no-probe \
+        >"$TMP/reenable-disabled.log" 2>&1; then
+    cat "$TMP/reenable-disabled.log" >&2
+    fail_control "angaractl activate failed for a disabled writer"
+fi
+assert_eq "$(systemctl is-enabled "$CONTROL_SERVICE" 2>/dev/null || true)" \
+    "disabled" "disabled writer stays disabled"
+[ ! -L "$CONTROL_WANTS" ] \
+    || fail_control "disabled writer gained $CONTROL_WANTS"
+[ ! -L "$CONTROL_OLD_WANTS" ] \
+    || fail_control "disabled writer kept $CONTROL_OLD_WANTS"
+
+# The failed-proxy scenario below requires an enabled writer.
+systemctl enable "$CONTROL_SERVICE" >/dev/null
+assert_control_enabled_link
 
 python3 "$M08_DIR/origin.py" --host 127.0.0.1 --port "$ORIGIN_PORT" \
     --log "$TMP/origin.log" >"$TMP/origin.out" 2>"$TMP/origin.err" &
@@ -305,7 +413,7 @@ wait_http_code "http://127.0.0.1:$PROXY_PORT" "http://127.0.0.1:$ORIGIN_PORT/" 2
     --config "$TMP/curl.conf"
 
 log "M11 step 6: explicit restart propagates to the writer"
-# 6. Explicit restart propagates to the writer through PartOf=.
+# 6. Explicit restart restarts an active writer; the enabled wants link keeps it.
 systemctl restart angara.service
 wait_both_active
 wait_server_ready
@@ -322,8 +430,36 @@ assert_eq "$(printf '%s' "$CLEAR3" | json_field result.state)" "applied" "restar
 wait_http_code "http://127.0.0.1:$PROXY_PORT" "http://127.0.0.1:$ORIGIN_PORT/" 200 \
     --config "$TMP/curl.conf"
 
-log "M11 step 7: stop removes both units and sockets"
-# 7. Stop removes both units and both sockets.
+log "M11 step 7: start after failed proxy brings up the enabled writer"
+trigger_proxy_failure
+systemctl reset-failed angara.service "$CONTROL_SERVICE" >/dev/null 2>&1 || true
+systemctl start angara.service
+wait_both_active
+wait_server_ready
+assert_eq "$(systemctl is-active angara.service)" "active" "proxy after start"
+assert_eq "$(systemctl is-active "$CONTROL_SERVICE")" "active" "writer after start"
+[ -S "$PUBLIC" ] || fail_control "public socket missing after start"
+[ -S "$PRIVATE" ] || fail_control "private socket missing after start"
+HELLO=$(call_as "$ADMIN" hello)
+assert_eq "$(printf '%s' "$HELLO" | json_field ok)" "True" "hello after start"
+set_block_applied
+
+log "M11 step 8: restart after failed proxy brings up the enabled writer"
+trigger_proxy_failure
+systemctl reset-failed angara.service "$CONTROL_SERVICE" >/dev/null 2>&1 || true
+systemctl restart angara.service
+wait_both_active
+wait_server_ready
+assert_eq "$(systemctl is-active angara.service)" "active" "proxy after restart"
+assert_eq "$(systemctl is-active "$CONTROL_SERVICE")" "active" "writer after restart"
+[ -S "$PUBLIC" ] || fail_control "public socket missing after restart"
+[ -S "$PRIVATE" ] || fail_control "private socket missing after restart"
+HELLO=$(call_as "$ADMIN" hello)
+assert_eq "$(printf '%s' "$HELLO" | json_field ok)" "True" "hello after restart"
+set_block_applied
+
+log "M11 step 9: stop removes both units and sockets"
+# 9. Stop removes both units and both sockets.
 systemctl stop angara.service
 for _ in $(seq 1 200); do
     if ! systemctl is-active --quiet angara.service \
@@ -338,6 +474,7 @@ if systemctl is-active --quiet angara.service \
 fi
 [ ! -e "$PUBLIC" ] || fail_control "public socket survived stop"
 [ ! -e "$PRIVATE" ] || fail_control "private socket survived stop"
+systemctl disable "$CONTROL_SERVICE" >/dev/null 2>&1 || true
 
 # Secrets must not reach either unit journal.
 LOG=$(journalctl -u angara.service -u "$CONTROL_SERVICE" --since "$START_TIME" -o cat --no-pager 2>/dev/null || true)

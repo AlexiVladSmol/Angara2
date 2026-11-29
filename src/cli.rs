@@ -741,7 +741,7 @@ where
         return EXIT_USAGE;
     }
     match crate::tui::run(&socket) {
-        Ok(()) => EXIT_OK,
+        Ok(code) => code,
         Err(error) => {
             eprintln!("error: {error}");
             EXIT_CONFIG_ERROR

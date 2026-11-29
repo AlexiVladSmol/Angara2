@@ -69,3 +69,39 @@ async fn m11_tui02_pty_disconnected_state_exits_cleanly() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m11_tui03_pty_signals_restore_terminal() {
+    let dir = common::TempDir::new("m11-tui-signals");
+    let socket = dir.path().join("missing.sock");
+    let binary = env!("CARGO_BIN_EXE_angara").to_owned();
+    for (mode, expected_code) in [
+        ("signal-term", 143),
+        ("signal-hup", 129),
+        ("signal-quit", 131),
+    ] {
+        let binary = binary.clone();
+        let socket = socket.clone();
+        let output = tokio::task::spawn_blocking(move || run_pty(&binary, &socket, mode))
+            .await
+            .expect("PTY task");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{mode}: stdout: {stdout}\nstderr: {stderr}"
+        );
+        assert!(
+            stdout.contains(&format!("TUI_SIGNAL_CODE={expected_code}")),
+            "{mode}: unexpected exit code: {stdout}\n{stderr}"
+        );
+        assert!(
+            stdout.contains("TUI_STTY_EQUAL=yes"),
+            "{mode}: terminal was not restored: {stdout}\n{stderr}"
+        );
+        assert!(
+            stdout.contains("TUI_SIGNAL_DONE"),
+            "{mode}: signal scenario did not finish: {stdout}\n{stderr}"
+        );
+    }
+}

@@ -57,4 +57,4 @@ StandardError=journal
 SyslogIdentifier=angara-control
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=angara.service

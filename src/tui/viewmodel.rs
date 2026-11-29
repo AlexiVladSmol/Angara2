@@ -457,6 +457,19 @@ impl ViewModel {
 
     pub fn apply_snapshot(&mut self, snapshot: Snapshot) {
         self.event_cursor = snapshot.event_cursor;
+        self.apply_snapshot_data(snapshot);
+    }
+
+    /// Applies a snapshot fetched by `RefreshAll`.
+    ///
+    /// The event cursor never moves backwards: events already applied from
+    /// the subscription may be newer than this snapshot.
+    pub fn apply_refresh_snapshot(&mut self, snapshot: Snapshot) {
+        self.event_cursor = self.event_cursor.max(snapshot.event_cursor);
+        self.apply_snapshot_data(snapshot);
+    }
+
+    fn apply_snapshot_data(&mut self, snapshot: Snapshot) {
         self.writable = snapshot.writable;
         self.status = Some(snapshot.proxy.status.clone());
         self.snapshot = Some(snapshot);
@@ -1172,7 +1185,6 @@ fn split_list(value: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::ReloadOutcome;
 
     fn user(name: &str, block: &str) -> UserStatus {
         UserStatus {
@@ -1180,6 +1192,61 @@ mod tests {
             block: block.to_owned(),
             blocked_until: None,
             remaining_seconds: None,
+        }
+    }
+
+    fn snapshot(cursor: u64) -> Snapshot {
+        Snapshot {
+            proxy: crate::control_protocol::ProxySnapshot {
+                api_version: 1,
+                instance_id: "test".to_owned(),
+                generation: 1,
+                config_version: "sha256:00".to_owned(),
+                users_version: Some("sha256:11".to_owned()),
+                config_path: "/etc/angara/angara.toml".to_owned(),
+                users_path: Some("/etc/angara/users.toml".to_owned()),
+                status: crate::control::StatusSnapshot {
+                    lifecycle: crate::control::Lifecycle::Running,
+                    generation: 1,
+                    config_version: "sha256:00".to_owned(),
+                    users_version: Some("sha256:11".to_owned()),
+                    live_generations: 1,
+                    uptime_ms: 1,
+                    worker_threads: 1,
+                    listeners: Vec::new(),
+                    egress: Vec::new(),
+                    max_client_connections: 1,
+                    max_connections: 1,
+                    client_active: 0,
+                    outbound_active: 0,
+                    tls_active: 0,
+                    connect_active: 0,
+                    auth_active: 0,
+                    dns_active: 0,
+                    pool_idle: 0,
+                    pool_leased: 0,
+                    reload_busy: false,
+                    last_reload: None,
+                },
+                access: crate::control::AccessSummary {
+                    source_allow: Vec::new(),
+                    rule_count: 0,
+                    ip_rule_count: 0,
+                    ip_default: "deny".to_owned(),
+                },
+                routing: crate::control_protocol::RoutingSummary {
+                    default_egress: "system".to_owned(),
+                    default_parent: None,
+                    rule_count: 0,
+                },
+                counters: crate::control_protocol::CounterSummary::default(),
+                user_count: 0,
+                block_count: 0,
+                connection_count: 0,
+                limits: crate::control_protocol::ApiLimits::default(),
+            },
+            event_cursor: cursor,
+            writable: true,
         }
     }
 
@@ -1279,58 +1346,7 @@ mod tests {
     #[test]
     fn forms_validate_confirmation_without_leaking_the_password() {
         let mut model = ViewModel::new();
-        model.snapshot = Some(Snapshot {
-            proxy: crate::control_protocol::ProxySnapshot {
-                api_version: 1,
-                instance_id: "test".to_owned(),
-                generation: 1,
-                config_version: "sha256:00".to_owned(),
-                users_version: Some("sha256:11".to_owned()),
-                config_path: "/etc/angara/angara.toml".to_owned(),
-                users_path: Some("/etc/angara/users.toml".to_owned()),
-                status: crate::control::StatusSnapshot {
-                    lifecycle: crate::control::Lifecycle::Running,
-                    generation: 1,
-                    config_version: "sha256:00".to_owned(),
-                    users_version: Some("sha256:11".to_owned()),
-                    live_generations: 1,
-                    uptime_ms: 1,
-                    worker_threads: 1,
-                    listeners: Vec::new(),
-                    egress: Vec::new(),
-                    max_client_connections: 1,
-                    max_connections: 1,
-                    client_active: 0,
-                    outbound_active: 0,
-                    tls_active: 0,
-                    connect_active: 0,
-                    auth_active: 0,
-                    dns_active: 0,
-                    pool_idle: 0,
-                    pool_leased: 0,
-                    reload_busy: false,
-                    last_reload: Some(ReloadOutcome::Applied { generation: 1 }),
-                },
-                access: crate::control::AccessSummary {
-                    source_allow: Vec::new(),
-                    rule_count: 0,
-                    ip_rule_count: 0,
-                    ip_default: "deny".to_owned(),
-                },
-                routing: crate::control_protocol::RoutingSummary {
-                    default_egress: "system".to_owned(),
-                    default_parent: None,
-                    rule_count: 0,
-                },
-                counters: crate::control_protocol::CounterSummary::default(),
-                user_count: 0,
-                block_count: 0,
-                connection_count: 0,
-                limits: crate::control_protocol::ApiLimits::default(),
-            },
-            event_cursor: 1,
-            writable: true,
-        });
+        model.snapshot = Some(snapshot(1));
         model.start_add_user();
         let form = model.form.as_mut().unwrap();
         form.fields[0].value = Zeroizing::new("alice".to_owned());
@@ -1340,6 +1356,23 @@ mod tests {
         assert!(model.form.is_some());
         assert!(model.form.as_ref().unwrap().error.is_some());
         assert!(!format!("{:?}", model.form.as_ref().unwrap().title).contains("secret"));
+    }
+
+    #[test]
+    fn refresh_snapshot_never_moves_the_event_cursor_backwards() {
+        let mut model = ViewModel::new();
+        model.event_cursor = 10;
+        model.apply_refresh_snapshot(snapshot(4));
+        assert_eq!(model.event_cursor, 10);
+        assert_eq!(
+            model
+                .snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.event_cursor),
+            Some(4)
+        );
+        model.apply_refresh_snapshot(snapshot(12));
+        assert_eq!(model.event_cursor, 12);
     }
 
     #[test]

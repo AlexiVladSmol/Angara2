@@ -35,6 +35,10 @@ grep -q '^candidate_id=' <(python3 "$TOP/verify_manifest.py" --root "$TOP")
 grep -q '^source_sha=' <(python3 "$TOP/verify_manifest.py" --root "$TOP")
 file "$TOP/bin/angara" | grep -q 'ELF 64-bit.*x86-64'
 grep -q '^# Managed by Angara package' "$TOP/systemd/angara.service"
+grep -q '^# Managed by Angara package' "$TOP/systemd/angara-control.service"
+grep -q '^WantedBy=angara.service$' "$TOP/systemd/angara-control.service"
+grep -q 'reenable_control_if_enabled' "$TOP/install.sh"
+grep -q 'systemctl reenable' "$TOP/angaractl"
 grep -q '^# Managed by Angara package' "$TOP/angaractl"
 grep -q 'Type=exec' "$TOP/systemd/angara.service"
 grep -q '^User=angara$' "$TOP/systemd/angara.service"

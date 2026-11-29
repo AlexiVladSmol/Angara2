@@ -401,6 +401,18 @@ install_managed_unit() {
     fi
 }
 
+# Move an enabled writer from the old multi-user.target link to the new
+# angara.service.wants link.  A disabled, masked or missing unit is left
+# untouched; the operator's enable choice is authoritative.
+reenable_control_if_enabled() {
+    [ -z "$DESTDIR" ] || return 0
+    [ "$NO_SYSTEMD" -eq 0 ] || return 0
+    command -v systemctl >/dev/null 2>&1 || return 0
+    [ "$(systemctl is-enabled "$CONTROL_SERVICE" 2>/dev/null || true)" = "enabled" ] \
+        || return 0
+    systemctl reenable "$CONTROL_SERVICE"
+}
+
 validate_managed_template() {
     local value=$1 part
     case "$value" in
@@ -695,6 +707,7 @@ fi
 
 if [ "$NO_SYSTEMD" -eq 0 ] && [ -z "$DESTDIR" ] && [ "$UNIT_CHANGED" -eq 1 ]; then
     systemctl daemon-reload
+    reenable_control_if_enabled
 fi
 
 printf 'candidate_id=%s\n' "$CANDIDATE"

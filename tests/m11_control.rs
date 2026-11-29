@@ -665,6 +665,7 @@ async fn m11_acl03_connect_first_match_follows_rule_edits() {
     let accepts = echo.accepts.load(Ordering::SeqCst);
     assert_eq!(connect_echo_status(proxy, &authority, "alice").await, 200);
     assert_eq!(connect_status(proxy, &authority, "bob").await, 403);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert_eq!(echo.accepts.load(Ordering::SeqCst), accepts + 1);
 
     // 4. Move deny-connect before allow-alice-port: alice is denied again.

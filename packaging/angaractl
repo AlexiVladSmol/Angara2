@@ -357,6 +357,17 @@ control_unit_present() {
     [ -e "$UNIT_DIR/$CONTROL_SERVICE" ]
 }
 
+# Move an enabled writer from the old multi-user.target link to the new
+# angara.service.wants link.  A disabled, masked or missing unit is left
+# untouched; the operator's enable choice is authoritative.
+reenable_control_if_enabled() {
+    control_unit_present || return 0
+    command -v systemctl >/dev/null 2>&1 || return 0
+    [ "$(systemctl is-enabled "$CONTROL_SERVICE" 2>/dev/null || true)" = "enabled" ] \
+        || return 0
+    systemctl reenable "$CONTROL_SERVICE"
+}
+
 service_active() {
     systemctl is-active --quiet "$SERVICE" \
         || { control_unit_present && systemctl is-active --quiet "$CONTROL_SERVICE"; }
@@ -649,6 +660,7 @@ restore_after_failure() {
         install_release_metadata "$target" || metadata_ok=0
         if [ "${UNIT_METADATA_CHANGED:-0}" -eq 1 ]; then
             systemctl daemon-reload >/dev/null 2>&1 || metadata_ok=0
+            reenable_control_if_enabled >/dev/null 2>&1 || metadata_ok=0
         fi
         # The operator's probe may point at the failed candidate's address;
         # the restored release must be checked against its own listener.
@@ -692,6 +704,12 @@ activate_candidate() {
     fi
     if [ "${UNIT_METADATA_CHANGED:-0}" -eq 1 ]; then
         if ! systemctl daemon-reload; then
+            if restore_after_failure "$old_current" "$old_previous"; then
+                ACTIVATION_RESTORED=1
+            fi
+            return 1
+        fi
+        if ! reenable_control_if_enabled; then
             if restore_after_failure "$old_current" "$old_previous"; then
                 ACTIVATION_RESTORED=1
             fi
@@ -810,6 +828,7 @@ command_recover() {
     install_release_metadata "$current"
     if [ "${UNIT_METADATA_CHANGED:-0}" -eq 1 ]; then
         systemctl daemon-reload || die "systemctl daemon-reload failed"
+        reenable_control_if_enabled || die "systemctl reenable $CONTROL_SERVICE failed"
     fi
     if service_active; then
         systemctl restart "$SERVICE" || die "systemctl restart $SERVICE failed"
