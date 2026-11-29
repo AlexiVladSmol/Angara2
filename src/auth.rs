@@ -404,6 +404,11 @@ pub(crate) fn is_valid_username(username: &str) -> bool {
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
+/// Whether a PHC string uses the accepted fixed Argon2id profile.
+pub(crate) fn is_valid_phc(phc: &str) -> bool {
+    validate_phc(phc).is_ok()
+}
+
 fn validate_phc(phc: &str) -> Result<(), PhcError> {
     if phc.is_empty() || phc.len() > MAX_PHC_BYTES || !phc.is_ascii() {
         return Err(PhcError::Shape);

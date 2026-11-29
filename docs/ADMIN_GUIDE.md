@@ -785,34 +785,60 @@ sudo -u nobody test -r /run/angara/control.sock && echo unexpected
 `angaractl status`, затем перезапускайте. Не вставляйте пароли, PHC и
 приватные ключи в Issue/PR/CI-артефакты.
 
-## 13. Локальная web-панель M12 (черновик контракта)
+## 13. Локальная web-панель M12
 
-Раздел фиксирует контракт M12; команды и файлы появятся в 12.2–12.6.
-Полный документ — [M12_WEB](tasks/M12_WEB.md). Панель обязательна для M12,
+Раздел описывает реализованную в 12.2 службу `angara-web.service`.
+Полный контракт — [M12_WEB](tasks/M12_WEB.md). Панель обязательна для M12,
 но остаётся выключенной по умолчанию; её сбой не затрагивает proxy/TUI.
+Экраны users/blocks/ACL/config и SSE-лента событий появятся в 12.3–12.5.
 
-### 13.1. Bind и включение
+### 13.1. Установка и включение
 
-IP и порт задаются в `/etc/angara-web/web.toml`; по умолчанию
-`127.0.0.1:7029`. Допустим назначенный системе IPv4/IPv6-адрес; wildcard
-`0.0.0.0`/`::` запрещён. Адрес не из loopback доступен из сети; ограничение
-firewall — ответственность администратора. Посмотреть адреса:
-`ip -br addr`.
+Установщик создаёт системного пользователя `angara-web` (без root) с
+фактическим членством в группах `angara` и `angara-admin`, каталоги
+`/etc/angara-web` и `/etc/angara-web/tls` (`0750 root:angara-web`) и unit
+`angara-web.service`. Служба не включается и не запускается автоматически.
+Повторная установка сохраняет конфигурацию, TLS, учётки и состояние
+`enabled`.
 
-После реализации:
+IP и порт задаются в `/etc/angara-web/web.toml` (`0640
+root:angara-web`); по умолчанию `127.0.0.1:7029`. Допустим назначенный
+системе IPv4/IPv6-адрес; wildcard `0.0.0.0`/`::` и порт ниже 1024
+отклоняются. Адрес не из loopback доступен из сети; ограничение firewall —
+ответственность администратора. Посмотреть адреса: `ip -br addr`.
+
+```toml
+schema_version = 1
+
+[server]
+bind = "127.0.0.1:7029"
+
+[tls]
+cert_chain_file = "/etc/angara-web/tls/panel-chain.pem"
+private_key_file = "/etc/angara-web/tls/panel-key.pem"
+```
+
+Проверьте владельца и режим: `sudo chown root:angara-web
+/etc/angara-web/web.toml && sudo chmod 0640 /etc/angara-web/web.toml`.
+
+После установки TLS и первой учётки:
 
 ```sh
 sudo systemctl enable --now angara-web.service
 sudo systemctl status angara-web.service
 ```
 
-Установка и обновление не включают службу автоматически. Занятый или
-несуществующий адрес не должен затрагивать `angara.service` и TUI.
+Занятый или несуществующий адрес, отсутствующий сертификат и ошибка
+разбора учёток не дают web-службе стартовать; `angara.service` и TUI
+продолжают работать.
 
 ### 13.2. TLS и SSH-туннель
 
 TLS обязателен; HTTP-fallback отсутствует. Для `127.0.0.1` сертификат должен
-содержать `IP:127.0.0.1` и `DNS:localhost`. Пример локального CA:
+содержать `IP:127.0.0.1` и `DNS:localhost`. Для `::1` — IP SAN `::1` и
+`localhost`. Для другого адреса — его IP SAN (DNS — при обращении по имени).
+Просроченный сертификат, несовпадение SAN и ошибка ключа отклоняются на
+старте. Пример локального CA:
 
 ```sh
 umask 077
@@ -832,12 +858,16 @@ openssl req -newkey rsa:3072 -sha256 -nodes \
 openssl x509 -req -sha256 -days 825 -in panel.csr \
   -CA panel-ca.pem -CAkey panel-ca.key -CAcreateserial \
   -extfile panel.ext -out panel-chain.pem
+
+sudo install -d -m 0750 -o root -g angara-web /etc/angara-web/tls
+sudo install -m 0640 -o root -g angara-web panel-chain.pem \
+  /etc/angara-web/tls/panel-chain.pem
+sudo install -m 0640 -o root -g angara-web panel-key.pem \
+  /etc/angara-web/tls/panel-key.pem
 ```
 
-Импортируйте `panel-ca.pem` в доверенные корни браузера. Для другого адреса
-замените SAN на его IP (при необходимости добавьте DNS) и используйте тот
-же адрес в `bind` и в браузере. Файлы панели лежат отдельно от
-`/etc/angara`; web-служба не должна читать users-файл, конфигурацию и
+Импортируйте `panel-ca.pem` в доверенные корни браузера. Файлы панели лежат
+отдельно от `/etc/angara`; web-служба не читает users-файл, конфигурацию и
 TLS-ключи прокси.
 
 SSH local forwarding:
@@ -853,20 +883,42 @@ ssh -L 7029:127.0.0.1:7029 user@server
 ### 13.3. Web-учётки
 
 Web-учётки отделены от пользователей прокси и хранятся в
-`/etc/angara-web/accounts.toml`. После реализации первая запись создаётся
-локально, скрытым вводом, только root:
+`/etc/angara-web/accounts.toml` (`0640 root:angara-web`). Первая запись
+создаётся локально, скрытым вводом, только root:
 
 ```sh
 sudo angara web user add --username operator --role admin
+sudo angara web user add --username watcher --role observer
+sudo angara web user passwd --username operator
+sudo angara web user role --username watcher --role admin
+sudo angara web user revoke --username watcher
+sudo angara web user list
 ```
 
-Пустое хранилище закрывает вход; автоматического «первого администратора»
-через браузер нет. Смена пароля, роли и отзыв аннулируют сессии. Точный
-формат, права и ограничения — в `M12_WEB.md`.
+`--password-stdin` — только для автоматизированных тестов; пароль не
+принимается через argv или переменные окружения. Пустое хранилище закрывает
+вход; автоматического «первого администратора» через браузер нет. После
+успешной записи CLI посылает `SIGHUP` активной службе. Смена пароля, роли и
+отзыв аннулируют сессии этой учётки; ошибка перечитывания файла закрывает
+вход и аннулирует все сессии.
 
-### 13.4. Ограничения первой версии
+### 13.4. Сессии, изоляция и ограничения
 
-Панель не публикуется в интернет, не управляет несколькими серверами, не
-делает SSO и не перезапускает прокси. Экран «Соединения» только показывает
-состояние: операции закрытия соединения в API v1 нет. Для работы с другой
-машины используйте SSH-туннель и доверенный сертификат.
+Сессия живёт 30 минут без активности и не более 8 часов; SSE её не
+продлевает. Cookie `__Host-angara_session` — `Secure`, `HttpOnly`,
+`SameSite=Strict`, без `Domain`. Вход и изменяющие запросы защищены CSRF;
+`Host` и `Origin` проверяются по адресу из `bind`. Панель принимает только
+`GET`/`POST`; CORS и HTTP-fallback отсутствуют.
+
+Служба работает от `angara-web` без root и возможностей, с
+`InaccessiblePaths=/etc/angara`; подключение к `control-read.sock`
+запрещено правами `0600 angara:angara` и даёт `EACCES`. Публичный
+`/run/angara/control.sock` доступен через группу `angara`. Журнал:
+`journalctl -u angara-web.service`; пароли, PHC, cookie и тела запросов в
+него не попадают.
+
+`angaractl status` показывает `web_service`, `web_active_state`,
+`web_unit_state` и безопасную команду просмотра журнала. Панель не
+публикуется в интернет, не управляет несколькими серверами, не делает SSO
+и не перезапускает прокси. Для работы с другой машины используйте SSH-туннель
+и доверенный сертификат.

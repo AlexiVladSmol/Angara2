@@ -659,6 +659,7 @@ jobs:
           SHA=$(awk '{print $1}' artifacts/b/SHA256SUMS)
           printf '%s  %s\n' "$SHA" "$ARCHIVE" | sha256sum -c - >/dev/null
           M08_ARCHIVE="$ARCHIVE" M08_SHA256="$SHA" bash tests/m08/install.sh
+          M08_ARCHIVE="$ARCHIVE" M08_SHA256="$SHA" bash tests/m12/install.sh
 
   systemd:
     name: Live systemd start/reload/stop/restart
@@ -702,6 +703,15 @@ jobs:
         run: sudo --preserve-env=M08_BIN bash tests/m08/systemd.sh
       - name: M11 installed control writer checks
         run: sudo --preserve-env=M08_BIN bash tests/m11/systemd_control.sh
+      - name: M12 installed web panel checks
+        run: |
+          set -euo pipefail
+          ARCHIVE=$(ls artifacts/b/*.tar.gz)
+          SHA=$(awk '{print $1}' artifacts/b/SHA256SUMS)
+          printf '%s  %s\n' "$SHA" "$ARCHIVE" | sha256sum -c - >/dev/null
+          export M12_ARCHIVE="$PWD/$ARCHIVE" M12_ARCHIVE_SHA="$SHA"
+          sudo --preserve-env=M08_BIN,M12_ARCHIVE,M12_ARCHIVE_SHA \
+            bash tests/m12/systemd_web.sh
       - name: Parent credentials recipe is readable by service user
         run: |
           set -euo pipefail
