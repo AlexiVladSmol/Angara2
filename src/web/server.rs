@@ -34,7 +34,7 @@ use tokio::time::MissedTickBehavior;
 use tokio_rustls::TlsAcceptor;
 
 use crate::auth;
-use crate::control_protocol::{ApiError, ErrorCode};
+use crate::control_protocol::{AccessChange, ApiError, ErrorCode};
 use crate::tls::prepare_listener;
 use crate::web::accounts::{AccountSet, Role};
 use crate::web::cert::{self, CertificateError};
@@ -80,7 +80,7 @@ const APP_JS: &str = r#"(() => {
     window.__angaraReload = window.setTimeout(() => window.location.reload(), 300);
   };
   const formDefaults = new WeakMap();
-  document.querySelectorAll("form[data-api]").forEach((form) => {
+  document.querySelectorAll("form[data-api], form[data-access-form]").forEach((form) => {
     const defaults = new Map();
     for (const element of form.elements) {
       if (["hidden", "submit", "button", "reset"].includes(element.type)) continue;
@@ -94,7 +94,7 @@ const APP_JS: &str = r#"(() => {
     formDefaults.set(form, defaults);
   });
   const formDraft = () => {
-    for (const form of document.querySelectorAll("form[data-api]")) {
+    for (const form of document.querySelectorAll("form[data-api], form[data-access-form]")) {
       if (form.contains(document.activeElement)) return true;
       const defaults = formDefaults.get(form);
       if (!defaults) continue;
@@ -169,7 +169,7 @@ const APP_JS: &str = r#"(() => {
         showStale("Данные устарели: показан результат операции; обновите страницу вручную.");
         return;
       }
-      if ((screen === "users" || screen === "blocks") && formDraft()) {
+      if ((screen === "users" || screen === "blocks" || screen === "access") && formDraft()) {
         showStale("Данные устарели: есть несохранённый черновик, обновление отложено.");
         window.__angaraPendingDraft = true;
         return;
@@ -182,7 +182,7 @@ const APP_JS: &str = r#"(() => {
         showStale("Данные устарели: показан результат операции; обновите страницу вручную.");
         return;
       }
-      if ((screen === "users" || screen === "blocks") && formDraft()) {
+      if ((screen === "users" || screen === "blocks" || screen === "access") && formDraft()) {
         showStale("Данные устарели: требуется сверка, обновление отложено из-за черновика.");
         window.__angaraPendingDraft = true;
         return;
@@ -414,6 +414,243 @@ const APP_JS: &str = r#"(() => {
       }
     });
   });
+
+  const accessCsrf = () => {
+    const input = document.querySelector('input[name="csrf"]');
+    return input ? input.value : "";
+  };
+  const accessVersion = () => {
+    const input = document.getElementById("access-version");
+    return input ? input.value : "";
+  };
+  const accessPreview = document.getElementById("access-preview");
+  const accessApply = document.getElementById("access-apply");
+  let pendingAccess = null;
+  const showAccess = (text) => {
+    if (!accessPreview) return;
+    accessPreview.textContent = text;
+    accessPreview.hidden = false;
+  };
+  const postAccess = async (path, payload) => {
+    const response = await fetch(path, {
+      method: "POST",
+      cache: "no-store",
+      headers: {
+        "Content-Type": "application/json",
+        "X-CSRF-Token": accessCsrf(),
+      },
+      body: JSON.stringify(payload),
+    });
+    let data = {};
+    try {
+      data = await response.json();
+    } catch (_) {}
+    return { response, data };
+  };
+  const previewAccess = async (change) => {
+    try {
+      const { response, data } = await postAccess("/api/access/preview", {
+        change,
+        expected_version: accessVersion(),
+      });
+      if (!response.ok) {
+        pendingAccess = null;
+        if (accessApply) accessApply.hidden = true;
+        const fields = data.fields ? " Поля: " + data.fields.join(", ") + "." : "";
+        showAccess("Ошибка предпросмотра: " + (data.message || data.code || "invalid") + "." + fields);
+        return;
+      }
+      pendingAccess = change;
+      const parts = [data.summary || "Предпросмотр готов."];
+      if (data.before) parts.push("До: " + data.before);
+      if (data.after) parts.push("После: " + data.after);
+      if (data.neighbor_before) parts.push("Сосед до: " + data.neighbor_before);
+      if (data.neighbor_after) parts.push("Сосед после: " + data.neighbor_after);
+      parts.push("Показано правил: " + (data.valid ? "кандидат валиден." : "кандидат невалиден."));
+      showAccess(parts.join("\n"));
+      if (accessApply) accessApply.hidden = false;
+    } catch (_) {
+      pendingAccess = null;
+      if (accessApply) accessApply.hidden = true;
+      showAccess("Предпросмотр не получен: связь потеряна.");
+    }
+  };
+  document.querySelectorAll("[data-access-change]").forEach((button) => {
+    button.addEventListener("click", () => {
+      try {
+        previewAccess(JSON.parse(button.dataset.accessChange));
+      } catch (_) {
+        showAccess("Некорректное изменение ACL.");
+      }
+    });
+  });
+  document.querySelectorAll("[data-access-edit]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const kind = button.dataset.accessEditKind;
+      const form = document.querySelector('form[data-access-form="' + kind + '"]');
+      if (!form) return;
+      let rule = {};
+      try {
+        rule = JSON.parse(button.dataset.accessEdit);
+      } catch (_) {
+        return;
+      }
+      form.querySelector('[name="index"]').value = button.dataset.accessEditIndex;
+      form.querySelector('[name="id"]').value = rule.id || "";
+      form.querySelector('[name="action"]').value = rule.action || "allow";
+      if (kind === "rule") {
+        for (const key of ["listeners", "sources", "methods", "ports", "users", "host_exact", "host_suffix"]) {
+          form.querySelector('[name="' + key + '"]').value = (rule[key] || []).join(", ");
+        }
+      } else {
+        form.querySelector('[name="networks"]').value = (rule.networks || []).join(", ");
+        form.querySelector('[name="allow_special"]').checked = Boolean(rule.allow_special);
+      }
+    });
+  });
+  const listValues = (form, name) => {
+    const input = form.querySelector('[name="' + name + '"]');
+    if (!input) return [];
+    return input.value
+      .split(",")
+      .map((value) => value.trim())
+      .filter(Boolean);
+  };
+  const optionalIndex = (form) => {
+    const input = form.querySelector('[name="index"]');
+    if (!input || !input.value.trim()) return null;
+    const value = Number(input.value);
+    return Number.isInteger(value) && value >= 0 ? value : null;
+  };
+  document.querySelectorAll("form[data-access-form]").forEach((form) => {
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const kind = form.dataset.accessForm;
+      if (kind === "source") {
+        const value = form.querySelector('[name="value"]').value.trim();
+        if (!value) return;
+        const index = optionalIndex(form);
+        previewAccess(index === null ? { kind: "source_add", value } : { kind: "source_add", value, index });
+      } else if (kind === "source_replace") {
+        previewAccess({ kind: "source_replace", values: listValues(form, "values") });
+      } else if (kind === "rule") {
+        const rule = {
+          id: form.querySelector('[name="id"]').value.trim(),
+          action: form.querySelector('[name="action"]').value.trim(),
+        };
+        for (const key of ["listeners", "sources", "methods", "ports", "users", "host_exact", "host_suffix"]) {
+          const values = listValues(form, key);
+          if (values.length) rule[key] = key === "ports" ? values.map(Number) : values;
+        }
+        if (rule.ports && rule.ports.some((value) => !Number.isInteger(value))) {
+          showAccess("Порты должны быть целыми числами.");
+          return;
+        }
+        const index = optionalIndex(form);
+        previewAccess(index === null ? { kind: "rule_create", rule } : { kind: "rule_update", index, rule });
+      } else if (kind === "ip") {
+        const rule = {
+          id: form.querySelector('[name="id"]').value.trim(),
+          action: form.querySelector('[name="action"]').value.trim(),
+          networks: listValues(form, "networks"),
+          allow_special: form.querySelector('[name="allow_special"]').checked,
+        };
+        const index = optionalIndex(form);
+        previewAccess(index === null ? { kind: "ip_create", rule } : { kind: "ip_update", index, rule });
+      } else if (kind === "ip_default") {
+        previewAccess({ kind: "ip_default", value: form.querySelector('[name="value"]').value });
+      }
+    });
+  });
+  if (accessApply) {
+    accessApply.addEventListener("click", async () => {
+      if (!pendingAccess) return;
+      try {
+        const { response, data } = await postAccess("/api/access/apply", {
+          change: pendingAccess,
+          expected_version: accessVersion(),
+        });
+        if (response.ok && data.state === "applied" && data.applied === true) {
+          showResult("ACL применён. Экран обновляется.", true);
+          window.setTimeout(() => window.location.reload(), 300);
+          return;
+        }
+        window.__angaraHoldResult = true;
+        const version = data.current_version ? " Действует версия: " + data.current_version + "." : "";
+        showResult("ACL не применён: " + (data.message || data.detail || data.code || "ошибка") + "." + version, false);
+      } catch (_) {
+        window.__angaraHoldResult = true;
+        showResult("ACL: результат неизвестен, проверьте версию вручную.", false);
+      }
+    });
+  }
+
+  const configResult = document.getElementById("config-result");
+  const showConfig = (text, ok) => {
+    if (!configResult) return;
+    configResult.textContent = text;
+    configResult.className = ok ? "ok" : "stale";
+    configResult.hidden = false;
+  };
+  document.querySelectorAll("[data-config-action]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const action = button.dataset.configAction;
+      const path = action === "validate" ? "/api/config/validate" : "/api/config/apply";
+      const payload = {};
+      if (action === "apply") {
+        const version = document.getElementById("config-version");
+        const generation = document.getElementById("config-generation");
+        if (version && version.value) payload.expected_version = version.value;
+        if (generation && generation.value) payload.expected_generation = Number(generation.value);
+      }
+      try {
+        const response = await fetch(path, {
+          method: "POST",
+          cache: "no-store",
+          headers: {
+            "Content-Type": "application/json",
+            "X-CSRF-Token": accessCsrf(),
+          },
+          body: JSON.stringify(payload),
+        });
+        let data = {};
+        try {
+          data = await response.json();
+        } catch (_) {}
+        if (action === "validate") {
+          let text = "Проверка: " + JSON.stringify(data);
+          let ok = false;
+          if (data.Valid) {
+            text = "Конфигурация валидна; поколение " + data.Valid.generation + ".";
+            ok = true;
+          } else if (data.Invalid) {
+            text = "Конфигурация отклонена. Поля: " + (data.Invalid.fields || []).join(", ") + ".";
+          } else if (data.RestartRequired) {
+            text = "Требуется перезапуск. Поля: " + (data.RestartRequired.fields || []).join(", ") + ".";
+          } else if (data.Conflict) {
+            text = "Конфликт поколения: действует " + data.Conflict.current + ".";
+          }
+          showConfig(text, ok);
+          return;
+        }
+        if (response.ok && data.state === "applied" && data.applied === true) {
+          showConfig("Конфигурация применена. Экран обновляется.", true);
+          window.setTimeout(() => window.location.reload(), 300);
+        } else if (data.state === "saved") {
+          showConfig("Сохранено на диске, но не применено.", false);
+        } else if (data.state === "restart_required") {
+          showConfig("Требуется перезапуск; активна прежняя политика.", false);
+        } else if (data.state === "unknown" || data.code === "unknown_result") {
+          showConfig("Результат неизвестен: проверьте версии вручную.", false);
+        } else {
+          const version = data.current_version ? " Действует версия: " + data.current_version + "." : "";
+          showConfig("Не применено: " + (data.message || data.detail || data.code || "ошибка") + "." + version, false);
+        }
+      } catch (_) {
+        showConfig("Результат неизвестен: связь потеряна.", false);
+      }
+    });
+  });
 })();
 "#;
 
@@ -426,6 +663,27 @@ struct UserWriteBody {
     operation_id: String,
     expected_version: String,
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccessWriteBody {
+    change: AccessChange,
+    #[serde(default)]
+    expected_version: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigApplyBody {
+    #[serde(default)]
+    expected_version: Option<String>,
+    #[serde(default)]
+    expected_generation: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyBody {}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -805,8 +1063,15 @@ async fn serve_request(
 ) -> Result<Response<WebBody>, Infallible> {
     let path = request.uri().path();
     let write_request = request.method() == Method::POST
-        && (matches!(path, "/api/users" | "/api/blocks")
-            || (path.starts_with("/api/users/") && path.ends_with("/password"))
+        && (matches!(
+            path,
+            "/api/users"
+                | "/api/blocks"
+                | "/api/access/preview"
+                | "/api/access/apply"
+                | "/api/config/validate"
+                | "/api/config/apply"
+        ) || (path.starts_with("/api/users/") && path.ends_with("/password"))
             || (path.starts_with("/api/blocks/") && path.ends_with("/clear")));
     let timeout = if write_request {
         Duration::from_millis(state.config.limits.request_timeout_ms).max(Duration::from_secs(80))
@@ -867,6 +1132,8 @@ async fn handle_request(
         (Method::GET, "/connections") => connections_page(&state, &request).await,
         (Method::GET, "/users") => users_page(&state, &request).await,
         (Method::GET, "/blocks") => blocks_page(&state, &request).await,
+        (Method::GET, "/access") => access_page(&state, &request).await,
+        (Method::GET, "/config") => config_page(&state, &request).await,
         (Method::GET, "/events") => events_page(&state, &request),
         (Method::GET, "/api/session") => session_json(&state, &request),
         (Method::GET, "/api/snapshot") => snapshot_json(&state, &request).await,
@@ -874,6 +1141,8 @@ async fn handle_request(
         (Method::GET, "/api/connections") => connections_json(&state, &request).await,
         (Method::GET, "/api/users") => users_json(&state, &request).await,
         (Method::GET, "/api/blocks") => blocks_json(&state, &request).await,
+        (Method::GET, "/api/access") => access_json(&state, &request).await,
+        (Method::GET, "/api/config") => config_json(&state, &request).await,
         (Method::GET, "/api/events") => events(Arc::clone(&state), &request),
         (Method::POST, "/api/users") => user_add(&state, request).await,
         (Method::POST, path) if user_password_path(path).is_some() => {
@@ -883,6 +1152,10 @@ async fn handle_request(
         (Method::POST, path) if block_clear_path(path).is_some() => {
             block_clear(&state, request).await
         }
+        (Method::POST, "/api/access/preview") => access_preview(&state, request).await,
+        (Method::POST, "/api/access/apply") => access_apply(&state, request).await,
+        (Method::POST, "/api/config/validate") => config_validate(&state, request).await,
+        (Method::POST, "/api/config/apply") => config_apply(&state, request).await,
         (Method::GET, "/static/app.css") => static_css(),
         (Method::GET, "/static/app.js") => static_js(),
         (Method::GET, "/favicon.ico") => empty(StatusCode::NO_CONTENT),
@@ -944,6 +1217,7 @@ fn query_allowed(request: &Request<Incoming>, path: &str) -> bool {
         "/api/events" | "/events" => &["cursor"],
         "/api/connections" | "/connections" => &["offset", "limit"],
         "/api/users" | "/users" | "/api/blocks" | "/blocks" => &["query", "offset", "limit"],
+        "/api/access" | "/access" => &["section", "offset", "limit"],
         _ => return false,
     };
     let mut seen = Vec::new();
@@ -1071,6 +1345,48 @@ fn list_query(request: &Request<Incoming>) -> Result<(String, usize, usize), ()>
     Ok((query, offset, limit))
 }
 
+fn access_query(request: &Request<Incoming>) -> Result<(String, usize, usize), ()> {
+    let mut section = "summary".to_owned();
+    let mut offset = 0_usize;
+    let mut limit = 50_usize;
+    if let Some(raw) = request.uri().query() {
+        for pair in raw.split('&') {
+            let mut parts = pair.splitn(2, '=');
+            let key = parts.next().unwrap_or_default();
+            let value = parts.next().unwrap_or_default();
+            match key {
+                "section" => section = percent_decode(value),
+                "offset" => offset = value.parse().map_err(|_| ())?,
+                "limit" => limit = value.parse().map_err(|_| ())?,
+                _ => return Err(()),
+            }
+        }
+    }
+    if !matches!(
+        section.as_str(),
+        "summary" | "source" | "rules" | "ip_rules"
+    ) {
+        return Err(());
+    }
+    if !(1..=100).contains(&limit) {
+        return Err(());
+    }
+    Ok((section, offset, limit))
+}
+
+fn project_config(value: Value, role: Role) -> Value {
+    if role == Role::Admin {
+        return value;
+    }
+    let mut value = value;
+    if let Some(object) = value.as_object_mut() {
+        for field in ["config_path", "users_path", "detail", "writable"] {
+            object.remove(field);
+        }
+    }
+    value
+}
+
 async fn users_version(state: &WebState) -> Result<String, ApiError> {
     let snapshot = state.snapshot_value().await?;
     Ok(snapshot
@@ -1127,6 +1443,18 @@ fn url_encode(value: &str) -> String {
         }
     }
     result
+}
+
+fn write_outcome_response(value: Value) -> Response<WebBody> {
+    let conflict = value
+        .get("state")
+        .and_then(Value::as_str)
+        .is_some_and(|state| state == "conflict");
+    let mut response = json_response(value);
+    if conflict {
+        *response.status_mut() = StatusCode::CONFLICT;
+    }
+    response
 }
 
 fn api_json_error(status: StatusCode, code: &str, message: &str) -> Response<WebBody> {
@@ -2047,6 +2375,577 @@ async fn block_clear(state: &WebState, request: Request<Incoming>) -> Response<W
     }
 }
 
+fn access_edit_button(label: &str, kind: &str, index: usize, rule: &Value) -> String {
+    let value = serde_json::to_string(rule).unwrap_or_default();
+    format!(
+        "<button type=\"button\" class=\"access-edit\" data-access-edit-kind=\"{}\" data-access-edit-index=\"{index}\" data-access-edit=\"{}\">{}</button>",
+        escape_html(kind),
+        escape_html(&value),
+        escape_html(label)
+    )
+}
+
+fn access_change_button(label: &str, change: &AccessChange) -> String {
+    let value = serde_json::to_string(change).unwrap_or_default();
+    format!(
+        "<button type=\"button\" class=\"access-preview\" data-access-change=\"{}\">{}</button>",
+        escape_html(&value),
+        escape_html(label)
+    )
+}
+
+async fn access_page(state: &WebState, request: &Request<Incoming>) -> Response<WebBody> {
+    let Some((_, info)) = session(state, request) else {
+        return redirect("/login");
+    };
+    if info.role != Role::Admin {
+        return plain(StatusCode::FORBIDDEN, "admin role required");
+    }
+    let (section, offset, limit) = match access_query(request) {
+        Ok(query) => query,
+        Err(()) => return plain(StatusCode::BAD_REQUEST, "invalid access query"),
+    };
+    let config = match state.control.request("config", Value::Null).await {
+        Ok(config) => config,
+        Err(error) => {
+            let body = writer_error_html(&error);
+            return html_response(
+                StatusCode::OK,
+                page_shell("ACL", &info, &body, "access", state.hub().latest()),
+            );
+        }
+    };
+    let version = config
+        .get("disk_config_version")
+        .and_then(Value::as_str)
+        .or_else(|| config.get("active_config_version").and_then(Value::as_str))
+        .unwrap_or_default()
+        .to_owned();
+    let page = match state
+        .control
+        .request(
+            "access",
+            json!({"section": section, "offset": offset, "limit": limit}),
+        )
+        .await
+    {
+        Ok(page) => page,
+        Err(error) => {
+            let body = writer_error_html(&error);
+            return html_response(
+                StatusCode::OK,
+                page_shell("ACL", &info, &body, "access", state.hub().latest()),
+            );
+        }
+    };
+    let source = page
+        .get("source_allow")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let rules = page
+        .get("rules")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let ip_rules = page
+        .get("ip_rules")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let total = page.get("total").and_then(Value::as_u64).unwrap_or(0);
+    let ip_default = page
+        .get("ip_default")
+        .and_then(Value::as_str)
+        .unwrap_or("deny");
+    let shown = match section.as_str() {
+        "source" => source.len(),
+        "rules" => rules.len(),
+        "ip_rules" => ip_rules.len(),
+        _ => 0,
+    };
+    let mut body = format!(
+        "<h1>ACL</h1><input id=\"access-version\" type=\"hidden\" value=\"{}\"><p><a href=\"/access?section=summary\">Сводка</a> · <a href=\"/access?section=source\">Source</a> · <a href=\"/access?section=rules\">Правила</a> · <a href=\"/access?section=ip_rules\">IP-правила</a></p><p>Показано {offset}–{} из {total}.</p>",
+        escape_html(&version),
+        offset.saturating_add(shown)
+    );
+    match section.as_str() {
+        "source" => {
+            body.push_str("<h2>Source allow</h2>");
+            if source.is_empty() {
+                body.push_str("<p>Список пуст.</p>");
+            } else {
+                body.push_str("<table><thead><tr><th>#</th><th>CIDR</th><th>Действие</th></tr></thead><tbody>");
+                for (index, value) in source.iter().enumerate() {
+                    let global = offset.saturating_add(index);
+                    body.push_str("<tr><td>");
+                    body.push_str(&global.to_string());
+                    body.push_str("</td><td>");
+                    body.push_str(&escape_html(&value_text(value)));
+                    body.push_str("</td><td>");
+                    body.push_str(&access_change_button(
+                        "Удалить",
+                        &AccessChange::SourceRemove { index: global },
+                    ));
+                    body.push_str("</td></tr>");
+                }
+                body.push_str("</tbody></table>");
+            }
+            body.push_str("<h3>Добавить / заменить</h3>");
+            body.push_str("<form data-access-form=\"source\"><label>CIDR <input name=\"value\" required></label><label>Позиция <input name=\"index\" type=\"number\" min=\"0\"></label><button type=\"submit\">Предпросмотр добавления</button></form>");
+            body.push_str("<form data-access-form=\"source_replace\"><label>Все CIDR через запятую <textarea name=\"values\" rows=\"3\" cols=\"60\"></textarea></label><button type=\"submit\">Предпросмотр замены</button></form>");
+        }
+        "rules" => {
+            body.push_str("<h2>Правила запросов</h2>");
+            if rules.is_empty() {
+                body.push_str("<p>Правил нет.</p>");
+            } else {
+                body.push_str("<table><thead><tr><th>#</th><th>ID</th><th>Action</th><th>Селекторы</th><th>Порядок</th></tr></thead><tbody>");
+                for (index, rule) in rules.iter().enumerate() {
+                    let global = offset.saturating_add(index);
+                    body.push_str("<tr><td>");
+                    body.push_str(&global.to_string());
+                    body.push_str("</td><td>");
+                    body.push_str(&escape_html(&value_text(
+                        rule.get("id").unwrap_or(&Value::Null),
+                    )));
+                    body.push_str("</td><td>");
+                    body.push_str(&escape_html(&value_text(
+                        rule.get("action").unwrap_or(&Value::Null),
+                    )));
+                    body.push_str("</td><td>");
+                    body.push_str(&escape_html(&value_text(rule)));
+                    body.push_str("</td><td>");
+                    if global > 0 {
+                        body.push_str(&access_change_button(
+                            "Выше",
+                            &AccessChange::RuleMove {
+                                from: global,
+                                to: global - 1,
+                            },
+                        ));
+                    }
+                    if index + 1 < rules.len() {
+                        body.push_str(&access_change_button(
+                            "Ниже",
+                            &AccessChange::RuleMove {
+                                from: global,
+                                to: global + 1,
+                            },
+                        ));
+                    }
+                    body.push_str(&access_change_button(
+                        "Удалить",
+                        &AccessChange::RuleDelete { index: global },
+                    ));
+                    body.push_str(&access_edit_button("Изменить", "rule", global, rule));
+                    body.push_str("</td></tr>");
+                }
+                body.push_str("</tbody></table>");
+            }
+            body.push_str("<h3>Создать или изменить правило</h3>");
+            body.push_str("<form data-access-form=\"rule\"><label>Индекс для update <input name=\"index\" type=\"number\" min=\"0\"></label><label>ID <input name=\"id\" required></label><label>Action <input name=\"action\" value=\"allow\" required></label><label>Listeners <input name=\"listeners\"></label><label>Sources <input name=\"sources\"></label><label>Methods <input name=\"methods\"></label><label>Ports <input name=\"ports\"></label><label>Users <input name=\"users\"></label><label>Host exact <input name=\"host_exact\"></label><label>Host suffix <input name=\"host_suffix\"></label><button type=\"submit\">Предпросмотр правила</button></form>");
+        }
+        "ip_rules" => {
+            body.push_str("<h2>IP-правила назначения</h2>");
+            body.push_str(&format!(
+                "<p>ip_default: <strong>{}</strong></p>",
+                escape_html(ip_default)
+            ));
+            body.push_str("<form data-access-form=\"ip_default\"><label>ip_default <select name=\"value\"><option value=\"deny\">deny</option><option value=\"public_only\">public_only</option></select></label><button type=\"submit\">Предпросмотр ip_default</button></form>");
+            if ip_rules.is_empty() {
+                body.push_str("<p>IP-правил нет.</p>");
+            } else {
+                body.push_str("<table><thead><tr><th>#</th><th>ID</th><th>Action</th><th>Networks</th><th>Allow special</th><th>Порядок</th></tr></thead><tbody>");
+                for (index, rule) in ip_rules.iter().enumerate() {
+                    let global = offset.saturating_add(index);
+                    body.push_str("<tr><td>");
+                    body.push_str(&global.to_string());
+                    body.push_str("</td><td>");
+                    body.push_str(&escape_html(&value_text(
+                        rule.get("id").unwrap_or(&Value::Null),
+                    )));
+                    body.push_str("</td><td>");
+                    body.push_str(&escape_html(&value_text(
+                        rule.get("action").unwrap_or(&Value::Null),
+                    )));
+                    body.push_str("</td><td>");
+                    body.push_str(&escape_html(&value_text(
+                        rule.get("networks").unwrap_or(&Value::Null),
+                    )));
+                    body.push_str("</td><td>");
+                    body.push_str(&escape_html(&value_text(
+                        rule.get("allow_special").unwrap_or(&Value::Null),
+                    )));
+                    body.push_str("</td><td>");
+                    if global > 0 {
+                        body.push_str(&access_change_button(
+                            "Выше",
+                            &AccessChange::IpMove {
+                                from: global,
+                                to: global - 1,
+                            },
+                        ));
+                    }
+                    if index + 1 < ip_rules.len() {
+                        body.push_str(&access_change_button(
+                            "Ниже",
+                            &AccessChange::IpMove {
+                                from: global,
+                                to: global + 1,
+                            },
+                        ));
+                    }
+                    body.push_str(&access_change_button(
+                        "Удалить",
+                        &AccessChange::IpDelete { index: global },
+                    ));
+                    body.push_str(&access_edit_button("Изменить", "ip", global, rule));
+                    body.push_str("</td></tr>");
+                }
+                body.push_str("</tbody></table>");
+            }
+            body.push_str("<h3>Создать или изменить IP-правило</h3>");
+            body.push_str("<form data-access-form=\"ip\"><label>Индекс для update <input name=\"index\" type=\"number\" min=\"0\"></label><label>ID <input name=\"id\" required></label><label>Action <input name=\"action\" value=\"allow\" required></label><label>Networks через запятую <input name=\"networks\"></label><label><input type=\"checkbox\" name=\"allow_special\" value=\"1\"> allow_special</label><button type=\"submit\">Предпросмотр IP-правила</button></form>");
+        }
+        _ => {
+            body.push_str("<h2>Сводка</h2><dl><dt>Source entries</dt><dd>");
+            body.push_str(&source.len().to_string());
+            body.push_str("</dd><dt>Rules</dt><dd>");
+            body.push_str(
+                &page
+                    .get("total")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .to_string(),
+            );
+            body.push_str("</dd><dt>IP default</dt><dd>");
+            body.push_str(&escape_html(ip_default));
+            body.push_str("</dd></dl>");
+        }
+    }
+    body.push_str("<div id=\"access-preview\" class=\"notice\" hidden></div><button id=\"access-apply\" type=\"button\" hidden>Применить предпросмотр</button><div id=\"write-result\" class=\"notice\" hidden></div>");
+    html_response(
+        StatusCode::OK,
+        page_shell("ACL", &info, &body, "access", state.hub().latest()),
+    )
+}
+
+async fn access_json(state: &WebState, request: &Request<Incoming>) -> Response<WebBody> {
+    let Some((_, info)) = session(state, request) else {
+        return api_json_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "authentication required",
+        );
+    };
+    if info.role != Role::Admin {
+        return api_json_error(StatusCode::FORBIDDEN, "forbidden", "admin role required");
+    }
+    let (section, offset, limit) = match access_query(request) {
+        Ok(query) => query,
+        Err(()) => {
+            return api_json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "invalid access query",
+            );
+        }
+    };
+    match state
+        .control
+        .request(
+            "access",
+            json!({"section": section, "offset": offset, "limit": limit}),
+        )
+        .await
+    {
+        Ok(value) => json_response(value),
+        Err(error) => api_error_response(&error, info.role),
+    }
+}
+
+async fn config_page(state: &WebState, request: &Request<Incoming>) -> Response<WebBody> {
+    let Some((_, info)) = session(state, request) else {
+        return redirect("/login");
+    };
+    let config = match state.control.request("config", Value::Null).await {
+        Ok(config) => project_config(config, info.role),
+        Err(error) => {
+            let body = writer_error_html(&error);
+            return html_response(
+                StatusCode::OK,
+                page_shell("Конфигурация", &info, &body, "config", state.hub().latest()),
+            );
+        }
+    };
+    let generation = config
+        .get("generation")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let disk_version = config
+        .get("disk_config_version")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let active_version = config
+        .get("active_config_version")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let mut body = format!(
+        "<h1>Конфигурация</h1><dl><dt>Активная версия</dt><dd>{}</dd><dt>Версия на диске</dt><dd>{}</dd><dt>Поколение</dt><dd>{}</dd><dt>Активная users-версия</dt><dd>{}</dd><dt>Users на диске</dt><dd>{}</dd><dt>Валидна</dt><dd>{}</dd><dt>Последнее применение</dt><dd>{}</dd></dl>",
+        escape_html(active_version),
+        escape_html(disk_version),
+        generation,
+        escape_html(
+            config
+                .get("active_users_version")
+                .and_then(Value::as_str)
+                .unwrap_or("—")
+        ),
+        escape_html(
+            config
+                .get("disk_users_version")
+                .and_then(Value::as_str)
+                .unwrap_or("—")
+        ),
+        escape_html(&value_text(config.get("valid").unwrap_or(&Value::Null))),
+        escape_html(&value_text(
+            config.get("last_reload").unwrap_or(&Value::Null)
+        ))
+    );
+    if info.role == Role::Admin {
+        body.push_str("<dl>");
+        if let Some(path) = config.get("config_path").and_then(Value::as_str) {
+            body.push_str(&format!(
+                "<dt>Config path</dt><dd>{}</dd>",
+                escape_html(path)
+            ));
+        }
+        if let Some(path) = config.get("users_path").and_then(Value::as_str) {
+            body.push_str(&format!(
+                "<dt>Users path</dt><dd>{}</dd>",
+                escape_html(path)
+            ));
+        }
+        body.push_str(&format!(
+            "<dt>Writable</dt><dd>{}</dd><dt>Last reload</dt><dd>{}</dd>",
+            escape_html(&value_text(config.get("writable").unwrap_or(&Value::Null))),
+            escape_html(&value_text(
+                config.get("last_reload").unwrap_or(&Value::Null)
+            ))
+        ));
+        if let Some(detail) = config.get("detail").and_then(Value::as_str) {
+            body.push_str(&format!(
+                "<dt>Детали</dt><dd class=\"state stale\">{}</dd>",
+                escape_html(detail)
+            ));
+        }
+        body.push_str("</dl>");
+        body.push_str(&format!(
+            "<input id=\"config-version\" type=\"hidden\" value=\"{}\"><input id=\"config-generation\" type=\"hidden\" value=\"{}\"><h2>Проверка и применение</h2><p><button type=\"button\" data-config-action=\"validate\">Проверить</button> <button type=\"button\" data-config-action=\"apply\">Применить</button></p><div id=\"config-result\" class=\"notice\" hidden></div>",
+            escape_html(disk_version),
+            generation
+        ));
+    }
+    html_response(
+        StatusCode::OK,
+        page_shell("Конфигурация", &info, &body, "config", state.hub().latest()),
+    )
+}
+
+async fn config_json(state: &WebState, request: &Request<Incoming>) -> Response<WebBody> {
+    let Some((_, info)) = session(state, request) else {
+        return api_json_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "authentication required",
+        );
+    };
+    match state.control.request("config", Value::Null).await {
+        Ok(value) => json_response(project_config(value, info.role)),
+        Err(error) => api_error_response(&error, info.role),
+    }
+}
+
+async fn access_preview(state: &WebState, request: Request<Incoming>) -> Response<WebBody> {
+    let Some((_, info)) = session(state, &request) else {
+        return api_json_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "authentication required",
+        );
+    };
+    if info.role != Role::Admin {
+        return api_json_error(StatusCode::FORBIDDEN, "forbidden", "admin role required");
+    }
+    let body: AccessWriteBody = match read_json_body(state, request, &info).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let mut args = json!({"change": body.change});
+    if let (Some(object), Some(version)) = (args.as_object_mut(), body.expected_version)
+        && !version.is_empty()
+    {
+        object.insert("expected_version".to_owned(), Value::String(version));
+    }
+    match state.control.request("access.preview", args).await {
+        Ok(value) => json_response(value),
+        Err(error) => api_error_response(&error, info.role),
+    }
+}
+
+async fn access_apply(state: &WebState, request: Request<Incoming>) -> Response<WebBody> {
+    let Some((_, info)) = session(state, &request) else {
+        return api_json_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "authentication required",
+        );
+    };
+    if info.role != Role::Admin {
+        return api_json_error(StatusCode::FORBIDDEN, "forbidden", "admin role required");
+    }
+    let body: AccessWriteBody = match read_json_body(state, request, &info).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let Some(expected_version) = body.expected_version else {
+        return api_json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "expected_version is required",
+        );
+    };
+    let args = json!({"change": body.change, "expected_version": expected_version});
+    let started = Instant::now();
+    match state.control.request_write("access.apply", args).await {
+        Ok(value) => {
+            log_write(
+                "access.apply",
+                &value,
+                &info,
+                None,
+                None,
+                started.elapsed().as_millis(),
+            );
+            write_outcome_response(value)
+        }
+        Err(error) => {
+            log_write_error(
+                "access.apply",
+                &error,
+                &info,
+                None,
+                None,
+                started.elapsed().as_millis(),
+            );
+            api_error_response(&error, info.role)
+        }
+    }
+}
+
+async fn config_validate(state: &WebState, request: Request<Incoming>) -> Response<WebBody> {
+    let Some((_, info)) = session(state, &request) else {
+        return api_json_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "authentication required",
+        );
+    };
+    if info.role != Role::Admin {
+        return api_json_error(StatusCode::FORBIDDEN, "forbidden", "admin role required");
+    }
+    let _body: EmptyBody = match read_json_body(state, request, &info).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let started = Instant::now();
+    match state
+        .control
+        .request_write("config.validate", Value::Null)
+        .await
+    {
+        Ok(value) => {
+            log_operation(
+                "config.validate",
+                "ok",
+                &info,
+                started.elapsed().as_millis(),
+            );
+            json_response(value)
+        }
+        Err(error) => {
+            log_write_error(
+                "config.validate",
+                &error,
+                &info,
+                None,
+                None,
+                started.elapsed().as_millis(),
+            );
+            api_error_response(&error, info.role)
+        }
+    }
+}
+
+async fn config_apply(state: &WebState, request: Request<Incoming>) -> Response<WebBody> {
+    let Some((_, info)) = session(state, &request) else {
+        return api_json_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "authentication required",
+        );
+    };
+    if info.role != Role::Admin {
+        return api_json_error(StatusCode::FORBIDDEN, "forbidden", "admin role required");
+    }
+    let body: ConfigApplyBody = match read_json_body(state, request, &info).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let mut args = json!({});
+    if let Some(object) = args.as_object_mut() {
+        if let Some(version) = body.expected_version {
+            object.insert("expected_version".to_owned(), Value::String(version));
+        }
+        if let Some(generation) = body.expected_generation {
+            object.insert("expected_generation".to_owned(), json!(generation));
+        }
+    }
+    let started = Instant::now();
+    match state.control.request_write("config.apply", args).await {
+        Ok(value) => {
+            log_write(
+                "config.apply",
+                &value,
+                &info,
+                None,
+                None,
+                started.elapsed().as_millis(),
+            );
+            write_outcome_response(value)
+        }
+        Err(error) => {
+            log_write_error(
+                "config.apply",
+                &error,
+                &info,
+                None,
+                None,
+                started.elapsed().as_millis(),
+            );
+            api_error_response(&error, info.role)
+        }
+    }
+}
+
+fn log_operation(op: &str, result: &str, info: &SessionInfo, duration_ms: u128) {
+    eprintln!(
+        "{}",
+        write_log_line(op, result, info, None, None, duration_ms)
+    );
+}
+
 fn error_code_name(error: &ApiError) -> String {
     serde_json::to_value(error.code)
         .ok()
@@ -2487,7 +3386,7 @@ fn static_js() -> Response<WebBody> {
 
 fn page_shell(title: &str, info: &SessionInfo, body: &str, screen: &str, cursor: u64) -> String {
     let admin_nav = if info.role == Role::Admin {
-        "<a href=\"/users\">Пользователи</a><a href=\"/blocks\">Блокировки</a>"
+        "<a href=\"/users\">Пользователи</a><a href=\"/blocks\">Блокировки</a><a href=\"/access\">ACL</a>"
     } else {
         ""
     };
@@ -2495,7 +3394,7 @@ fn page_shell(title: &str, info: &SessionInfo, body: &str, screen: &str, cursor:
         r#"<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Angara · {title}</title><link rel="stylesheet" href="/static/app.css"></head>
-<body data-screen="{screen}" data-cursor="{cursor}"><header><strong>Angara</strong><nav><a href="/overview">Обзор</a><a href="/routes">Входы</a><a href="/connections">Соединения</a>{admin_nav}<a href="/events">События</a></nav>
+<body data-screen="{screen}" data-cursor="{cursor}"><header><strong>Angara</strong><nav><a href="/overview">Обзор</a><a href="/routes">Входы</a><a href="/connections">Соединения</a>{admin_nav}<a href="/config">Конфигурация</a><a href="/events">События</a></nav>
 <span class="who">{} · {}</span><form method="post" action="/logout"><input type="hidden" name="csrf" value="{}"><button type="submit">Выйти</button></form></header>
 <main><p id="freshness" class="stale" hidden></p>{}</main><script src="/static/app.js" defer></script></body></html>"#,
         escape_html(&info.username),

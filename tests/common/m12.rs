@@ -134,6 +134,10 @@ pub struct TestWriter {
     connections: Arc<std::sync::RwLock<Value>>,
     users: Arc<std::sync::RwLock<Value>>,
     blocks: Arc<std::sync::RwLock<Value>>,
+    access: Arc<std::sync::RwLock<Value>>,
+    config: Arc<std::sync::RwLock<Value>>,
+    access_preview: Arc<std::sync::RwLock<Value>>,
+    reload_result: Arc<std::sync::RwLock<Value>>,
     writes: Arc<Mutex<Vec<Value>>>,
     write_result: Arc<std::sync::RwLock<Value>>,
     write_error: Arc<std::sync::RwLock<Option<Value>>>,
@@ -181,6 +185,35 @@ pub async fn start_writer_with_connections(
         "offset": 0,
         "total": 0
     })));
+    let access = Arc::new(std::sync::RwLock::new(json!({
+        "section": "summary",
+        "source_allow": [],
+        "rules": [],
+        "ip_rules": [],
+        "ip_default": "deny",
+        "offset": 0,
+        "total": 0
+    })));
+    let config = Arc::new(std::sync::RwLock::new(json!({
+        "config_path": "/etc/angara/angara.toml",
+        "users_path": "/etc/angara/users.toml",
+        "active_config_version": "sha256:aaaa",
+        "disk_config_version": "sha256:aaaa",
+        "active_users_version": "sha256:bbbb",
+        "disk_users_version": "sha256:bbbb",
+        "generation": 42,
+        "last_reload": null,
+        "writable": true,
+        "valid": true,
+        "detail": null
+    })));
+    let access_preview = Arc::new(std::sync::RwLock::new(json!({
+        "summary": "preview",
+        "before": "before",
+        "after": "after",
+        "valid": true
+    })));
+    let reload_result = Arc::new(std::sync::RwLock::new(json!({"Valid": {"generation": 42}})));
     let writes = Arc::new(Mutex::new(Vec::new()));
     let write_result = Arc::new(std::sync::RwLock::new(json!({
         "state": "applied",
@@ -199,6 +232,10 @@ pub async fn start_writer_with_connections(
     let task_connections = Arc::clone(&connections);
     let task_users = Arc::clone(&users);
     let task_blocks = Arc::clone(&blocks);
+    let task_access = Arc::clone(&access);
+    let task_config = Arc::clone(&config);
+    let task_access_preview = Arc::clone(&access_preview);
+    let task_reload_result = Arc::clone(&reload_result);
     let task_writes = Arc::clone(&writes);
     let task_write_result = Arc::clone(&write_result);
     let task_write_error = Arc::clone(&write_error);
@@ -217,6 +254,10 @@ pub async fn start_writer_with_connections(
                 Arc::clone(&task_connections),
                 Arc::clone(&task_users),
                 Arc::clone(&task_blocks),
+                Arc::clone(&task_access),
+                Arc::clone(&task_config),
+                Arc::clone(&task_access_preview),
+                Arc::clone(&task_reload_result),
                 Arc::clone(&task_writes),
                 Arc::clone(&task_write_result),
                 Arc::clone(&task_write_error),
@@ -236,6 +277,10 @@ pub async fn start_writer_with_connections(
         connections,
         users,
         blocks,
+        access,
+        config,
+        access_preview,
+        reload_result,
         writes,
         write_result,
         write_error,
@@ -253,6 +298,10 @@ async fn handle_connection(
     connections: Arc<std::sync::RwLock<Value>>,
     users: Arc<std::sync::RwLock<Value>>,
     blocks: Arc<std::sync::RwLock<Value>>,
+    access: Arc<std::sync::RwLock<Value>>,
+    config: Arc<std::sync::RwLock<Value>>,
+    access_preview: Arc<std::sync::RwLock<Value>>,
+    reload_result: Arc<std::sync::RwLock<Value>>,
     writes: Arc<Mutex<Vec<Value>>>,
     write_result: Arc<std::sync::RwLock<Value>>,
     write_error: Arc<std::sync::RwLock<Option<Value>>>,
@@ -311,9 +360,44 @@ async fn handle_connection(
             }
         }
     }
+    if op == "access.preview" {
+        let result = access_preview
+            .read()
+            .map(|value| value.clone())
+            .unwrap_or(Value::Null);
+        let response = json!({
+            "v": 1,
+            "id": id,
+            "ok": true,
+            "result": result,
+            "event_cursor": cursor,
+        });
+        let _ = write_json(&mut reader, &response).await;
+        return;
+    }
+    if op == "config.validate" {
+        let result = reload_result
+            .read()
+            .map(|value| value.clone())
+            .unwrap_or(Value::Null);
+        let response = json!({
+            "v": 1,
+            "id": id,
+            "ok": true,
+            "result": result,
+            "event_cursor": cursor,
+        });
+        let _ = write_json(&mut reader, &response).await;
+        return;
+    }
     if matches!(
         op,
-        "user.add" | "user.password" | "block.set" | "block.clear"
+        "user.add"
+            | "user.password"
+            | "block.set"
+            | "block.clear"
+            | "access.apply"
+            | "config.apply"
     ) {
         if let Ok(mut log) = writes.lock() {
             log.push(request.clone());
@@ -373,6 +457,18 @@ async fn handle_connection(
             "blocks",
             &request,
         )),
+        "access" => Some(
+            access
+                .read()
+                .map(|value| value.clone())
+                .unwrap_or(Value::Null),
+        ),
+        "config" => Some(
+            config
+                .read()
+                .map(|value| value.clone())
+                .unwrap_or(Value::Null),
+        ),
         _ => None,
     };
     let response = match result {
@@ -485,6 +581,30 @@ impl TestWriter {
     pub fn set_blocks(&self, value: Value) {
         if let Ok(mut blocks) = self.blocks.write() {
             *blocks = value;
+        }
+    }
+
+    pub fn set_access(&self, value: Value) {
+        if let Ok(mut access) = self.access.write() {
+            *access = value;
+        }
+    }
+
+    pub fn set_access_preview(&self, value: Value) {
+        if let Ok(mut preview) = self.access_preview.write() {
+            *preview = value;
+        }
+    }
+
+    pub fn set_config(&self, value: Value) {
+        if let Ok(mut config) = self.config.write() {
+            *config = value;
+        }
+    }
+
+    pub fn set_reload_result(&self, value: Value) {
+        if let Ok(mut result) = self.reload_result.write() {
+            *result = value;
         }
     }
 
