@@ -468,6 +468,7 @@ const APP_JS: &str = r#"(() => {
       if (data.neighbor_after) parts.push("Сосед после: " + data.neighbor_after);
       parts.push("Показано правил: " + (data.valid ? "кандидат валиден." : "кандидат невалиден."));
       showAccess(parts.join("\n"));
+      window.__angaraHoldResult = true;
       if (accessApply) accessApply.hidden = false;
     } catch (_) {
       pendingAccess = null;
@@ -640,6 +641,9 @@ const APP_JS: &str = r#"(() => {
           showConfig("Сохранено на диске, но не применено.", false);
         } else if (data.state === "restart_required") {
           showConfig("Требуется перезапуск; активна прежняя политика.", false);
+        } else if (data.state === "conflict" || data.code === "conflict") {
+          const version = data.current_version ? " Действует версия: " + data.current_version + "." : "";
+          showConfig("Конфликт версии; перезаписи нет." + version, false);
         } else if (data.state === "unknown" || data.code === "unknown_result") {
           showConfig("Результат неизвестен: проверьте версии вручную.", false);
         } else {
