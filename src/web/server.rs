@@ -352,7 +352,10 @@ const APP_JS: &str = r#"(() => {
         form.querySelectorAll('input[type="password"]').forEach((input) => {
           input.value = "";
         });
-        if (response.ok && data.state && data.state !== "unknown" && data.state !== "rejected") {
+        if (data.state === "unknown" || data.code === "unknown_result") {
+          const version = data.current_version ? " Действует версия: " + data.current_version + "." : "";
+          showResult("Результат неизвестен: проверьте объект и версию, повторяйте только вручную." + version, false);
+        } else if (response.ok && data.state && data.state !== "rejected") {
           showResult("Сохранено: " + data.state + ". Экран обновляется.", true);
           window.setTimeout(() => window.location.reload(), 300);
         } else {
@@ -2932,6 +2935,7 @@ mod tests {
             "__angaraPendingReload",
             "__angaraPendingDraft",
             "formDraft",
+            "unknown_result",
             "angara-connection-focus",
             "selectionchange",
             "addEventListener(\"open\"",
