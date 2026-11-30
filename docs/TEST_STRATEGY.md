@@ -273,8 +273,9 @@ loopback и veth, конфликт порта, `InaccessiblePaths=/etc/angara`, 
 Автоматическая часть 12.3: `tests/m12_web_monitor.rs` (экраны overview/routes/
 connections/events, observer-проекция, страницы по 100 записей, автоматическое
 обновление после события, fallback при закрытом SSE, offset выбранной строки
-connections, отложенное обновление при фокусе/выделении и один общий snapshot
-при параллельных запросах) и
+connections, восстановление фокуса строки после обновления, отложенное
+обновление при выделенном тексте и один общий snapshot при параллельных
+запросах) и
 `tests/m12_web_sse.rs` (fanout, `Last-Event-ID`, роли, resync с одним снимком,
 рестарт writer-а/instance, повторный resync после reconnect, закрытие
 медленной сессии и heartbeat-очереди, `resync` при catch-up больше очереди).

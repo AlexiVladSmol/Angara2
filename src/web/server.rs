@@ -187,36 +187,41 @@ const APP_JS: &str = r#"(() => {
       note.textContent = "Выбранное соединение завершилось.";
       note.hidden = false;
     }
+    const focusId = window.sessionStorage.getItem("angara-connection-focus");
+    if (focusId) {
+      window.sessionStorage.removeItem("angara-connection-focus");
+      const focusedRow = rows.find((row) => row.dataset.connectionId === focusId);
+      if (focusedRow) focusedRow.focus();
+    }
   }
 
   if (screen === "connections") {
-    const focused = () => {
-      const active = document.activeElement;
-      return active && active !== document.body && active !== document.documentElement;
-    };
     const hasSelection = () => {
       const selection = window.getSelection();
       return selection && !selection.isCollapsed;
     };
-    const canReload = () => !focused() && !hasSelection();
-    const reloadWhenIdle = () => {
-      if (window.__angaraPendingReload && canReload()) {
-        window.__angaraPendingReload = false;
-        window.location.reload();
+    const saveFocus = () => {
+      const active = document.activeElement;
+      if (active && active.dataset && active.dataset.connectionId) {
+        window.sessionStorage.setItem("angara-connection-focus", active.dataset.connectionId);
       }
     };
-    window.setInterval(() => {
-      if (document.visibilityState !== "visible") return;
-      if (!canReload()) {
+    const reloadNow = () => {
+      if (hasSelection()) {
         window.__angaraPendingReload = true;
+        showStale("Данные устарели: обновление отложено, пока выделен текст.");
         return;
       }
+      saveFocus();
+      window.__angaraPendingReload = false;
       window.location.reload();
+    };
+    window.setInterval(() => {
+      if (document.visibilityState === "visible") reloadNow();
     }, 5000);
-    document.addEventListener("focusout", () => {
-      window.setTimeout(reloadWhenIdle, 0);
+    document.addEventListener("selectionchange", () => {
+      if (window.__angaraPendingReload && !hasSelection()) reloadNow();
     });
-    document.addEventListener("selectionchange", reloadWhenIdle);
   }
 })();
 "#;
@@ -2018,7 +2023,7 @@ mod tests {
             "12000",
             "connections-page",
             "__angaraPendingReload",
-            "focusout",
+            "angara-connection-focus",
             "selectionchange",
             "addEventListener(\"open\"",
         ] {
