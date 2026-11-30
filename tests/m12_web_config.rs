@@ -150,6 +150,14 @@ async fn m12_web_config01_roles_projection_and_apply() {
     assert!(page.text().contains("Активная версия"));
     assert!(page.text().contains("/etc/angara/angara.toml"));
     assert!(page.text().contains("data-config-action=\"validate\""));
+    assert!(page.text().contains("/static/app.js"));
+
+    let js = m12::get(&mut admin, &host, "/static/app.js", &[]).await;
+    assert_eq!(js.head.status, 200);
+    let js = js.text();
+    assert!(js.contains("outcomeForWrite"));
+    assert!(js.contains("__angaraHoldResult"));
+    assert!(js.contains("Требуется перезапуск; активна прежняя политика"));
 
     let api = m12::get(
         &mut admin,
@@ -177,6 +185,18 @@ async fn m12_web_config01_roles_projection_and_apply() {
     let validate: Value = serde_json::from_slice(&validate.body).expect("reload JSON");
     assert!(validate.get("Valid").is_some());
 
+    let missing = m12::post_json(
+        &mut admin,
+        &host,
+        &origin,
+        &admin_login.session_cookie,
+        &admin_login.csrf,
+        "/api/config/apply",
+        &json!({}),
+    )
+    .await;
+    assert_eq!(missing.head.status, 400);
+
     let apply = m12::post_json(
         &mut admin,
         &host,
@@ -200,6 +220,18 @@ async fn m12_web_config01_roles_projection_and_apply() {
         "applied": false,
         "detail": "listener change requires restart"
     }));
+    let missing = m12::post_json(
+        &mut admin,
+        &host,
+        &origin,
+        &admin_login.session_cookie,
+        &admin_login.csrf,
+        "/api/config/apply",
+        &json!({}),
+    )
+    .await;
+    assert_eq!(missing.head.status, 400);
+
     let apply = m12::post_json(
         &mut admin,
         &host,

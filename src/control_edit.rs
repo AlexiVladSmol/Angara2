@@ -494,6 +494,83 @@ pub fn access_fragment(document: &DocumentMut, change: &AccessChange) -> String 
     bounded(&output, 12 * 1024)
 }
 
+/// Returns the nearest ordered rules around one changed entry. `before`
+/// selects the pre-edit position for moves; the caller computes the second
+/// side after applying the edit.
+pub fn access_neighbors(
+    document: &DocumentMut,
+    change: &AccessChange,
+    before: bool,
+) -> (Option<String>, Option<String>) {
+    let Some(access) = document.get("access").and_then(Item::as_table) else {
+        return (None, None);
+    };
+    let (header, tables, position) = match change {
+        AccessChange::SourceAdd { .. }
+        | AccessChange::SourceRemove { .. }
+        | AccessChange::SourceReplace { .. }
+        | AccessChange::IpDefault { .. } => return (None, None),
+        AccessChange::RuleMove { from, to } => (
+            "access.rules",
+            access.get("rules").and_then(Item::as_array_of_tables),
+            if before { *from } else { *to },
+        ),
+        AccessChange::RuleCreate { index, .. } => (
+            "access.rules",
+            access.get("rules").and_then(Item::as_array_of_tables),
+            index.unwrap_or_else(|| {
+                access
+                    .get("rules")
+                    .and_then(Item::as_array_of_tables)
+                    .map_or(0, toml_edit::ArrayOfTables::len)
+            }),
+        ),
+        AccessChange::RuleUpdate { index, .. } | AccessChange::RuleDelete { index, .. } => (
+            "access.rules",
+            access.get("rules").and_then(Item::as_array_of_tables),
+            *index,
+        ),
+        AccessChange::IpMove { from, to } => (
+            "access.ip_rules",
+            access.get("ip_rules").and_then(Item::as_array_of_tables),
+            if before { *from } else { *to },
+        ),
+        AccessChange::IpCreate { index, .. } => (
+            "access.ip_rules",
+            access.get("ip_rules").and_then(Item::as_array_of_tables),
+            index.unwrap_or_else(|| {
+                access
+                    .get("ip_rules")
+                    .and_then(Item::as_array_of_tables)
+                    .map_or(0, toml_edit::ArrayOfTables::len)
+            }),
+        ),
+        AccessChange::IpUpdate { index, .. } | AccessChange::IpDelete { index, .. } => (
+            "access.ip_rules",
+            access.get("ip_rules").and_then(Item::as_array_of_tables),
+            *index,
+        ),
+    };
+    let Some(tables) = tables else {
+        return (None, None);
+    };
+    if tables.is_empty() {
+        return (None, None);
+    }
+    let position = position.min(tables.len().saturating_sub(1));
+    let neighbor = |index: usize| {
+        tables.get(index).map(|table| {
+            let id = table.get("id").and_then(Item::as_str).unwrap_or("");
+            let action = table.get("action").and_then(Item::as_str).unwrap_or("");
+            format!("{header}[{index}]={id} ({action})")
+        })
+    };
+    (
+        position.checked_sub(1).and_then(neighbor),
+        neighbor(position.saturating_add(1)),
+    )
+}
+
 fn push_rule_fragment(
     output: &mut String,
     tables: &toml_edit::ArrayOfTables,
@@ -699,6 +776,36 @@ default_egress = "system"
         assert!(output.contains("# first comment"));
         assert!(output.contains("[routing]"));
         assert!(output.contains("# config comment"));
+    }
+
+    #[test]
+    fn access_neighbors_report_order_around_a_move() {
+        let text = r#"schema_version = 1
+
+[access]
+
+[[access.rules]]
+id = "one"
+action = "allow"
+
+[[access.rules]]
+id = "two"
+action = "deny"
+
+[[access.rules]]
+id = "three"
+action = "allow"
+"#;
+        let mut document = doc(text);
+        let (before, _) =
+            access_neighbors(&document, &AccessChange::RuleMove { from: 2, to: 0 }, true);
+        assert!(before.is_some());
+        apply_access_edit(&mut document, &AccessChange::RuleMove { from: 2, to: 0 }).unwrap();
+        let (_, after) =
+            access_neighbors(&document, &AccessChange::RuleMove { from: 2, to: 0 }, false);
+        assert!(after.is_some());
+        assert!(before.unwrap().contains("two"));
+        assert!(after.unwrap().contains("one"));
     }
 
     #[test]

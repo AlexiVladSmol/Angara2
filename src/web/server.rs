@@ -282,6 +282,38 @@ const APP_JS: &str = r#"(() => {
     result.className = ok ? "ok" : "stale";
     result.hidden = false;
   };
+  const outcomeForWrite = (data) => {
+    const version = data.current_version ? " Действует версия: " + data.current_version + "." : "";
+    const detail = data.detail || data.message || "";
+    const fields = Array.isArray(data.fields) && data.fields.length
+      ? " Поля: " + data.fields.join(", ") + "."
+      : "";
+    if (data.state === "applied" && data.applied === true) {
+      return { text: "Применено. Экран обновляется.", ok: true, hold: false, applied: true };
+    }
+    if (data.state === "unknown" || data.code === "unknown_result") {
+      return { text: "Результат неизвестен: проверьте объект и версию, повторяйте только вручную." + version, ok: false, hold: true, applied: false };
+    }
+    if (data.state === "saved") {
+      return { text: "Сохранено на диске, но не применено. Повторите проверку или примените конфигурацию." + version, ok: false, hold: true, applied: false };
+    }
+    if (data.state === "checked") {
+      return { text: "Проверено; изменений нет." + version, ok: true, hold: true, applied: false };
+    }
+    if (data.state === "rejected" || data.code === "invalid_candidate") {
+      return { text: "Отклонено: " + (detail || "кандидат отклонён") + "." + fields + version, ok: false, hold: true, applied: false };
+    }
+    if (data.state === "restart_required") {
+      return { text: "Требуется перезапуск; активна прежняя политика. " + (detail || "изменение требует перезапуска") + "." + fields + version, ok: false, hold: true, applied: false };
+    }
+    if (data.state === "conflict" || data.code === "conflict") {
+      return { text: "Конфликт: " + (detail || "файл изменён с момента открытия формы") + "." + version, ok: false, hold: true, applied: false };
+    }
+    if (data.state === "applied") {
+      return { text: "Применение не подтверждено: сверьте активную версию и повторите вручную." + version, ok: false, hold: true, applied: false };
+    }
+    return { text: "Не применено: " + (detail || data.code || "ошибка") + "." + fields + version, ok: false, hold: true, applied: false };
+  };
   const csrfFor = (form) => {
     const input = form.querySelector('input[name="csrf"]');
     return input ? input.value : "";
@@ -352,6 +384,7 @@ const APP_JS: &str = r#"(() => {
       } else {
         url = url.replace("{username}", encodeURIComponent(payload.username || ""));
       }
+      window.__angaraHoldResult = true;
       try {
         const response = await fetch(url, {
           method: "POST",
@@ -369,42 +402,19 @@ const APP_JS: &str = r#"(() => {
         form.querySelectorAll('input[type="password"]').forEach((input) => {
           input.value = "";
         });
-        const version = data.current_version ? " Действует версия: " + data.current_version + "." : "";
-        if (data.state === "unknown" || data.code === "unknown_result") {
-          window.__angaraHoldResult = true;
-          showResult("Результат неизвестен: проверьте объект и версию, повторяйте только вручную." + version, false);
-        } else if (data.state === "applied" && data.applied === true) {
-          showResult("Применено. Экран обновляется.", true);
-          window.setTimeout(() => window.location.reload(), 300);
-        } else if (data.state === "saved" || data.state === "applied") {
-          window.__angaraHoldResult = true;
-          refreshOperationId(form);
-          showResult("Сохранено на диске, но не применено. Повторите проверку или примените конфигурацию." + version, false);
-        } else if (data.state === "checked") {
-          window.__angaraHoldResult = true;
-          refreshOperationId(form);
-          showResult("Проверено; изменений нет." + version, false);
-        } else if (data.state === "rejected") {
-          window.__angaraHoldResult = true;
-          refreshOperationId(form);
-          const message = data.detail || data.message || "кандидат отклонён";
-          showResult("Отклонено: " + message + "." + version, false);
-        } else if (data.state === "restart_required") {
-          window.__angaraHoldResult = true;
-          refreshOperationId(form);
-          const message = data.detail || data.message || "требуется перезапуск";
-          showResult("Требуется перезапуск; активна прежняя политика. " + message + "." + version, false);
-        } else if (data.state === "conflict" || data.code === "conflict") {
-          window.__angaraHoldResult = true;
-          refreshOperationId(form);
-          const message = data.message || "файл изменён с момента открытия формы";
-          showResult("Конфликт: " + message + "." + version, false);
-        } else {
-          window.__angaraHoldResult = true;
-          refreshOperationId(form);
-          const message = data.message || data.code || "операция отклонена";
-          showResult("Не применено: " + message + "." + version, false);
-        }
+        const outcome = outcomeForWrite(data);
+        const refreshOperation = data.state === "checked"
+          || data.state === "saved"
+          || (data.state === "applied" && data.applied !== true)
+          || data.state === "rejected"
+          || data.state === "restart_required"
+          || data.state === "conflict"
+          || data.code === "conflict"
+          || data.code === "invalid_candidate";
+        if (refreshOperation) refreshOperationId(form);
+        window.__angaraHoldResult = !outcome.applied;
+        showResult(outcome.text, outcome.ok);
+        if (outcome.applied) window.setTimeout(() => window.location.reload(), 300);
       } catch (_) {
         window.__angaraHoldResult = true;
         form.querySelectorAll('input[type="password"]').forEach((input) => {
@@ -566,22 +576,23 @@ const APP_JS: &str = r#"(() => {
   if (accessApply) {
     accessApply.addEventListener("click", async () => {
       if (!pendingAccess) return;
+      window.__angaraHoldResult = true;
       try {
-        const { response, data } = await postAccess("/api/access/apply", {
+        const { data } = await postAccess("/api/access/apply", {
           change: pendingAccess,
           expected_version: accessVersion(),
         });
-        if (response.ok && data.state === "applied" && data.applied === true) {
-          showResult("ACL применён. Экран обновляется.", true);
-          window.setTimeout(() => window.location.reload(), 300);
-          return;
-        }
-        window.__angaraHoldResult = true;
-        const version = data.current_version ? " Действует версия: " + data.current_version + "." : "";
-        showResult("ACL не применён: " + (data.message || data.detail || data.code || "ошибка") + "." + version, false);
+        const outcome = outcomeForWrite(data);
+        showResult(outcome.text, outcome.ok);
+        pendingAccess = null;
+        accessApply.hidden = true;
+        window.__angaraHoldResult = !outcome.applied;
+        if (outcome.applied) window.setTimeout(() => window.location.reload(), 300);
       } catch (_) {
+        pendingAccess = null;
+        accessApply.hidden = true;
         window.__angaraHoldResult = true;
-        showResult("ACL: результат неизвестен, проверьте версию вручную.", false);
+        showResult("Результат неизвестен: связь потеряна. Сверьте версию и повторите вручную.", false);
       }
     });
   }
@@ -603,6 +614,7 @@ const APP_JS: &str = r#"(() => {
         const generation = document.getElementById("config-generation");
         if (version && version.value) payload.expected_version = version.value;
         if (generation && generation.value) payload.expected_generation = Number(generation.value);
+        window.__angaraHoldResult = true;
       }
       try {
         const response = await fetch(path, {
@@ -634,23 +646,12 @@ const APP_JS: &str = r#"(() => {
           showConfig(text, ok);
           return;
         }
-        if (response.ok && data.state === "applied" && data.applied === true) {
-          showConfig("Конфигурация применена. Экран обновляется.", true);
-          window.setTimeout(() => window.location.reload(), 300);
-        } else if (data.state === "saved") {
-          showConfig("Сохранено на диске, но не применено.", false);
-        } else if (data.state === "restart_required") {
-          showConfig("Требуется перезапуск; активна прежняя политика.", false);
-        } else if (data.state === "conflict" || data.code === "conflict") {
-          const version = data.current_version ? " Действует версия: " + data.current_version + "." : "";
-          showConfig("Конфликт версии; перезаписи нет." + version, false);
-        } else if (data.state === "unknown" || data.code === "unknown_result") {
-          showConfig("Результат неизвестен: проверьте версии вручную.", false);
-        } else {
-          const version = data.current_version ? " Действует версия: " + data.current_version + "." : "";
-          showConfig("Не применено: " + (data.message || data.detail || data.code || "ошибка") + "." + version, false);
-        }
+        const outcome = outcomeForWrite(data);
+        showConfig(outcome.text, outcome.ok);
+        window.__angaraHoldResult = !outcome.applied;
+        if (outcome.applied) window.setTimeout(() => window.location.reload(), 300);
       } catch (_) {
+        if (action === "apply") window.__angaraHoldResult = true;
         showConfig("Результат неизвестен: связь потеряна.", false);
       }
     });
@@ -679,10 +680,8 @@ struct AccessWriteBody {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ConfigApplyBody {
-    #[serde(default)]
-    expected_version: Option<String>,
-    #[serde(default)]
-    expected_generation: Option<u64>,
+    expected_version: String,
+    expected_generation: u64,
 }
 
 #[derive(Deserialize)]
@@ -2425,6 +2424,11 @@ async fn access_page(state: &WebState, request: &Request<Incoming>) -> Response<
         .or_else(|| config.get("active_config_version").and_then(Value::as_str))
         .unwrap_or_default()
         .to_owned();
+    let active_version = config
+        .get("active_config_version")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
     let page = match state
         .control
         .request(
@@ -2473,6 +2477,23 @@ async fn access_page(state: &WebState, request: &Request<Incoming>) -> Response<
         escape_html(&version),
         offset.saturating_add(shown)
     );
+    if !version.is_empty() && !active_version.is_empty() && version != active_version {
+        body.push_str("<p class=\"state stale\">Активная политика отличается от файла на диске; индексы таблицы относятся к диску.</p>");
+    }
+    let access_snapshot = state
+        .snapshot_value()
+        .await
+        .ok()
+        .and_then(|snapshot| snapshot.get("access").cloned())
+        .unwrap_or(Value::Null);
+    let rule_count = access_snapshot
+        .get("rule_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let ip_rule_count = access_snapshot
+        .get("ip_rule_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     match section.as_str() {
         "source" => {
             body.push_str("<h2>Source allow</h2>");
@@ -2529,7 +2550,7 @@ async fn access_page(state: &WebState, request: &Request<Incoming>) -> Response<
                             },
                         ));
                     }
-                    if index + 1 < rules.len() {
+                    if global.saturating_add(1) < total as usize {
                         body.push_str(&access_change_button(
                             "Ниже",
                             &AccessChange::RuleMove {
@@ -2591,7 +2612,7 @@ async fn access_page(state: &WebState, request: &Request<Incoming>) -> Response<
                             },
                         ));
                     }
-                    if index + 1 < ip_rules.len() {
+                    if global.saturating_add(1) < total as usize {
                         body.push_str(&access_change_button(
                             "Ниже",
                             &AccessChange::IpMove {
@@ -2616,13 +2637,9 @@ async fn access_page(state: &WebState, request: &Request<Incoming>) -> Response<
             body.push_str("<h2>Сводка</h2><dl><dt>Source entries</dt><dd>");
             body.push_str(&source.len().to_string());
             body.push_str("</dd><dt>Rules</dt><dd>");
-            body.push_str(
-                &page
-                    .get("total")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0)
-                    .to_string(),
-            );
+            body.push_str(&rule_count.to_string());
+            body.push_str("</dd><dt>IP rules</dt><dd>");
+            body.push_str(&ip_rule_count.to_string());
             body.push_str("</dd><dt>IP default</dt><dd>");
             body.push_str(&escape_html(ip_default));
             body.push_str("</dd></dl>");
@@ -2872,7 +2889,7 @@ async fn config_validate(state: &WebState, request: Request<Incoming>) -> Respon
         Ok(value) => {
             log_operation(
                 "config.validate",
-                "ok",
+                reload_result_name(&value),
                 &info,
                 started.elapsed().as_millis(),
             );
@@ -2907,15 +2924,10 @@ async fn config_apply(state: &WebState, request: Request<Incoming>) -> Response<
         Ok(body) => body,
         Err(response) => return response,
     };
-    let mut args = json!({});
-    if let Some(object) = args.as_object_mut() {
-        if let Some(version) = body.expected_version {
-            object.insert("expected_version".to_owned(), Value::String(version));
-        }
-        if let Some(generation) = body.expected_generation {
-            object.insert("expected_generation".to_owned(), json!(generation));
-        }
-    }
+    let args = json!({
+        "expected_version": body.expected_version,
+        "expected_generation": body.expected_generation,
+    });
     let started = Instant::now();
     match state.control.request_write("config.apply", args).await {
         Ok(value) => {
@@ -2940,6 +2952,28 @@ async fn config_apply(state: &WebState, request: Request<Incoming>) -> Response<
             );
             api_error_response(&error, info.role)
         }
+    }
+}
+
+fn reload_result_name(value: &Value) -> &'static str {
+    if value.get("Valid").is_some() {
+        "valid"
+    } else if value.get("Invalid").is_some() {
+        "invalid"
+    } else if value.get("RestartRequired").is_some() {
+        "restart_required"
+    } else if value.get("Conflict").is_some() {
+        "conflict"
+    } else if value.get("Busy").is_some() {
+        "busy"
+    } else if value.get("TimedOut").is_some() {
+        "timeout"
+    } else if value.get("Cancelled").is_some() {
+        "cancelled"
+    } else if value.get("ShuttingDown").is_some() {
+        "shutting_down"
+    } else {
+        "internal"
     }
 }
 

@@ -103,6 +103,10 @@ async fn m12_web_access01_pages_sections_and_roles() {
         .await;
         assert_eq!(response.head.status, 200, "section {section}");
         assert!(response.text().contains(marker), "section {section}");
+        if section == "summary" {
+            assert!(response.text().contains("<dt>Rules</dt><dd>2</dd>"));
+            assert!(response.text().contains("<dt>IP rules</dt><dd>1</dd>"));
+        }
         if section != "summary" {
             assert!(
                 response.text().contains("data-access-form"),
@@ -110,6 +114,30 @@ async fn m12_web_access01_pages_sections_and_roles() {
             );
         }
     }
+
+    writer.set_config(json!({
+        "active_config_version": "sha256:aaaa",
+        "disk_config_version": "sha256:bbbb",
+        "generation": 42
+    }));
+    let warning = m12::get(
+        &mut admin,
+        &host,
+        "/access?section=summary",
+        &[("Cookie", &cookie)],
+    )
+    .await;
+    assert_eq!(warning.head.status, 200);
+    assert!(warning.text().contains("Активная политика отличается"));
+
+    let js = m12::get(&mut admin, &host, "/static/app.js", &[]).await;
+    assert_eq!(js.head.status, 200);
+    let js = js.text();
+    assert!(js.contains("outcomeForWrite"));
+    assert!(js.contains("Результат неизвестен"));
+    assert!(js.contains("__angaraHoldResult"));
+    assert!(js.contains("pendingAccess = null"));
+    assert!(js.contains("accessApply.hidden = true"));
 
     let api = m12::get(
         &mut admin,
@@ -240,6 +268,32 @@ async fn m12_web_access03_real_acl_apply_changes_http_and_connect_first_match() 
 
     let config = m11::ok(&socket, "config", json!({})).await;
     let version = config["disk_config_version"].as_str().unwrap().to_owned();
+    let preview_body = json!({
+        "change": {
+            "kind": "rule_create",
+            "index": 0,
+            "rule": {"id": "deny-all", "action": "deny"}
+        },
+        "expected_version": version
+    });
+    let response = m12::post_json(
+        &mut client,
+        &host,
+        &origin_header,
+        &login.session_cookie,
+        &login.csrf,
+        "/api/access/preview",
+        &preview_body,
+    )
+    .await;
+    assert_eq!(response.head.status, 200);
+    let preview: Value = serde_json::from_slice(&response.body).expect("preview JSON");
+    assert!(
+        preview["neighbor_after"]
+            .as_str()
+            .is_some_and(|value| value.contains("allow")),
+        "real writer preview has no ordered neighbor: {preview}"
+    );
     let deny = json!({
         "change": {
             "kind": "rule_create",
