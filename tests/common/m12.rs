@@ -6,8 +6,8 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::common::m03::{self, RawClient};
 use crate::common::m06;
@@ -132,6 +132,11 @@ pub struct TestWriter {
     subscriptions: Arc<AtomicUsize>,
     snapshot: Arc<std::sync::RwLock<Value>>,
     connections: Arc<std::sync::RwLock<Value>>,
+    users: Arc<std::sync::RwLock<Value>>,
+    blocks: Arc<std::sync::RwLock<Value>>,
+    writes: Arc<Mutex<Vec<Value>>>,
+    write_result: Arc<std::sync::RwLock<Value>>,
+    write_error: Arc<std::sync::RwLock<Option<Value>>>,
     events: broadcast::Sender<Value>,
     stop: broadcast::Sender<()>,
     task: JoinHandle<()>,
@@ -166,6 +171,25 @@ pub async fn start_writer_with_connections(
     let subscriptions = Arc::new(AtomicUsize::new(0));
     let snapshot = Arc::new(std::sync::RwLock::new(snapshot));
     let connections = Arc::new(std::sync::RwLock::new(connections));
+    let users = Arc::new(std::sync::RwLock::new(json!({
+        "users": [],
+        "offset": 0,
+        "total": 0
+    })));
+    let blocks = Arc::new(std::sync::RwLock::new(json!({
+        "blocks": [],
+        "offset": 0,
+        "total": 0
+    })));
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let write_result = Arc::new(std::sync::RwLock::new(json!({
+        "state": "applied",
+        "saved": true,
+        "version": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "generation": 43,
+        "applied": true
+    })));
+    let write_error = Arc::new(std::sync::RwLock::new(None));
     let (events, _) = broadcast::channel(512);
     let (stop, _) = broadcast::channel(8);
     let task_calls = Arc::clone(&calls);
@@ -173,6 +197,11 @@ pub async fn start_writer_with_connections(
     let task_subscriptions = Arc::clone(&subscriptions);
     let task_snapshot = Arc::clone(&snapshot);
     let task_connections = Arc::clone(&connections);
+    let task_users = Arc::clone(&users);
+    let task_blocks = Arc::clone(&blocks);
+    let task_writes = Arc::clone(&writes);
+    let task_write_result = Arc::clone(&write_result);
+    let task_write_error = Arc::clone(&write_error);
     let task_events = events.clone();
     let task_stop = stop.clone();
     let task = tokio::spawn(async move {
@@ -186,6 +215,11 @@ pub async fn start_writer_with_connections(
                 status.clone(),
                 Arc::clone(&task_snapshot),
                 Arc::clone(&task_connections),
+                Arc::clone(&task_users),
+                Arc::clone(&task_blocks),
+                Arc::clone(&task_writes),
+                Arc::clone(&task_write_result),
+                Arc::clone(&task_write_error),
                 Arc::clone(&task_snapshot_calls),
                 Arc::clone(&task_subscriptions),
                 task_events.clone(),
@@ -200,6 +234,11 @@ pub async fn start_writer_with_connections(
         subscriptions,
         snapshot,
         connections,
+        users,
+        blocks,
+        writes,
+        write_result,
+        write_error,
         events,
         stop,
         task,
@@ -212,6 +251,11 @@ async fn handle_connection(
     status: Value,
     snapshot: Arc<std::sync::RwLock<Value>>,
     connections: Arc<std::sync::RwLock<Value>>,
+    users: Arc<std::sync::RwLock<Value>>,
+    blocks: Arc<std::sync::RwLock<Value>>,
+    writes: Arc<Mutex<Vec<Value>>>,
+    write_result: Arc<std::sync::RwLock<Value>>,
+    write_error: Arc<std::sync::RwLock<Option<Value>>>,
     snapshot_calls: Arc<AtomicUsize>,
     subscriptions: Arc<AtomicUsize>,
     events: broadcast::Sender<Value>,
@@ -267,28 +311,68 @@ async fn handle_connection(
             }
         }
     }
+    if matches!(
+        op,
+        "user.add" | "user.password" | "block.set" | "block.clear"
+    ) {
+        if let Ok(mut log) = writes.lock() {
+            log.push(request.clone());
+        }
+        if let Some(error) = write_error.read().ok().and_then(|error| error.clone()) {
+            let response = json!({
+                "v": 1,
+                "id": id,
+                "ok": false,
+                "error": error,
+                "event_cursor": cursor,
+            });
+            let _ = write_json(&mut reader, &response).await;
+            return;
+        }
+        let result = write_result
+            .read()
+            .map(|value| value.clone())
+            .unwrap_or(Value::Null);
+        let response = json!({
+            "v": 1,
+            "id": id,
+            "ok": true,
+            "result": result,
+            "event_cursor": cursor,
+        });
+        let _ = write_json(&mut reader, &response).await;
+        return;
+    }
     let result = match op {
         "snapshot" => {
             snapshot_calls.fetch_add(1, Ordering::SeqCst);
             Some(snapshot_value)
         }
         "status" => Some(status),
-        "connections" => Some({
-            let base = connections
+        "connections" => Some(paginate(
+            connections
                 .read()
                 .map(|value| value.clone())
-                .unwrap_or(Value::Null);
-            let offset = request.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-            let limit = request.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
-            let mut page = base.clone();
-            if let Some(rows) = base.get("connections").and_then(Value::as_array) {
-                page["connections"] =
-                    Value::Array(rows.iter().skip(offset).take(limit).cloned().collect());
-                page["offset"] = json!(offset);
-                page["total"] = json!(rows.len());
-            }
-            page
-        }),
+                .unwrap_or(Value::Null),
+            "connections",
+            &request,
+        )),
+        "users" => Some(paginate(
+            users
+                .read()
+                .map(|value| value.clone())
+                .unwrap_or(Value::Null),
+            "users",
+            &request,
+        )),
+        "blocks" => Some(paginate(
+            blocks
+                .read()
+                .map(|value| value.clone())
+                .unwrap_or(Value::Null),
+            "blocks",
+            &request,
+        )),
         _ => None,
     };
     let response = match result {
@@ -308,6 +392,34 @@ async fn handle_connection(
         }),
     };
     let _ = write_json(&mut reader, &response).await;
+}
+
+fn paginate(base: Value, field: &str, request: &Value) -> Value {
+    let offset = request.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let limit = request.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
+    let query = request
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let mut page = base.clone();
+    if let Some(rows) = base.get(field).and_then(Value::as_array) {
+        let filtered: Vec<Value> = rows
+            .iter()
+            .filter(|row| {
+                query.is_empty()
+                    || row
+                        .get("username")
+                        .and_then(Value::as_str)
+                        .is_some_and(|username| username.to_ascii_lowercase().contains(&query))
+            })
+            .cloned()
+            .collect();
+        page[field] = Value::Array(filtered.iter().skip(offset).take(limit).cloned().collect());
+        page["offset"] = json!(offset);
+        page["total"] = json!(filtered.len());
+    }
+    page
 }
 
 async fn write_json(
@@ -362,6 +474,37 @@ impl TestWriter {
         if let Ok(mut connections) = self.connections.write() {
             *connections = value;
         }
+    }
+
+    pub fn set_users(&self, value: Value) {
+        if let Ok(mut users) = self.users.write() {
+            *users = value;
+        }
+    }
+
+    pub fn set_blocks(&self, value: Value) {
+        if let Ok(mut blocks) = self.blocks.write() {
+            *blocks = value;
+        }
+    }
+
+    pub fn set_write_result(&self, value: Value) {
+        if let Ok(mut result) = self.write_result.write() {
+            *result = value;
+        }
+    }
+
+    pub fn set_write_error(&self, value: Option<Value>) {
+        if let Ok(mut error) = self.write_error.write() {
+            *error = value;
+        }
+    }
+
+    pub fn writes(&self) -> Vec<Value> {
+        self.writes
+            .lock()
+            .map(|writes| writes.clone())
+            .unwrap_or_default()
     }
 
     pub fn disconnect_subscriptions(&self) {
@@ -536,6 +679,32 @@ pub async fn post(
         .await
         .expect("send POST");
     client.read_response().await.expect("read POST response")
+}
+
+pub async fn post_json(
+    client: &mut RawClient<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
+    host: &str,
+    origin: &str,
+    session_cookie: &str,
+    csrf: &str,
+    path: &str,
+    body: &Value,
+) -> m03::RawResponse {
+    let body = serde_json::to_vec(body).expect("JSON body");
+    let cookie = format!("__Host-angara_session={session_cookie}");
+    post(
+        client,
+        host,
+        path,
+        &[
+            ("Origin", origin),
+            ("Cookie", &cookie),
+            ("Content-Type", "application/json"),
+            ("X-CSRF-Token", csrf),
+        ],
+        &body,
+    )
+    .await
 }
 
 pub fn header_cookie(response: &m03::RawResponse, name: &str) -> Option<String> {

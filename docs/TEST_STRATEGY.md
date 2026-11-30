@@ -279,7 +279,14 @@ connections, восстановление фокуса строки после �
 `tests/m12_web_sse.rs` (fanout, `Last-Event-ID`, роли, resync с одним снимком,
 рестарт writer-а/instance, повторный resync после reconnect, закрытие
 медленной сессии и heartbeat-очереди, `resync` при catch-up больше очереди).
-Ручная часть: Firefox и Chromium через SSH-туннель, доверенный TLS,
+Автоматическая часть 12.4: `tests/m12_web_users.rs` (admin-only страницы и
+API, observer 403, `user.add`, `user.password`, `operation_id`), 
+`tests/m12_web_blocks.rs` (`block.set` duration/absolute/permanent,
+`block.clear`, реальные HTTP и CONNECT 407/200 через прокси) и
+`tests/m12_web_writes.rs` (conflict, unknown result, повтор с тем же
+`operation_id`, отсутствие пароля в ответах). Ручная часть B05/B06/B07:
+изменение из web видно в TUI и наоборот, 407/200 на реальном клиенте,
+восстановление после конфликта. Ручная часть: Firefox и Chromium через SSH-туннель, доверенный TLS,
 широкое/узкое окно, клавиатура, блокировка, ACL preview и восстановление
 SSE. B11-пороги (RSS, FD, p95, throughput) фиксируются до измерений.
 Для `src/`/`packaging/` PR M12 нужен `workflow_dispatch` с часовым soak по

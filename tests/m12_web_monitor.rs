@@ -85,6 +85,7 @@ async fn m12_web_monitor02_event_marks_snapshot_stale_and_refreshes_once() {
     writer.set_snapshot(updated);
     let before = writer.snapshot_calls();
     writer.emit_event(8, "config_applied", None, None);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     let refreshed = m12::get(&mut client, &host, "/api/snapshot", &[("Cookie", &cookie)]).await;
     assert_eq!(refreshed.head.status, 200);
     let refreshed: Value = serde_json::from_slice(&refreshed.body).expect("snapshot JSON");
@@ -242,6 +243,7 @@ async fn m12_web_monitor01_pages_roles_and_connections_pages() {
     assert!(js.text().contains("EventSource.CLOSED"));
     assert!(js.text().contains("__angaraFallback"));
     assert!(js.text().contains("__angaraPendingReload"));
+    assert!(js.text().contains("__angaraPendingDraft"));
     assert!(js.text().contains("angara-connection-focus"));
     assert!(js.text().contains("selectionchange"));
     assert!(js.text().contains("connections-page"));
