@@ -242,6 +242,7 @@ async fn m12_web_monitor01_pages_roles_and_connections_pages() {
     assert!(js.text().contains("EventSource.CLOSED"));
     assert!(js.text().contains("__angaraFallback"));
     assert!(js.text().contains("__angaraPendingReload"));
+    assert!(js.text().contains("__angaraPendingDraft"));
     assert!(js.text().contains("angara-connection-focus"));
     assert!(js.text().contains("selectionchange"));
     assert!(js.text().contains("connections-page"));

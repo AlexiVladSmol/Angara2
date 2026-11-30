@@ -13,6 +13,7 @@ use tokio::sync::Semaphore;
 use crate::control_protocol::{API_VERSION, ApiError, ErrorCode, EventEnvelope, Response};
 
 const READ_TIMEOUT: Duration = Duration::from_secs(6);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(75);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_LINE_BYTES: usize = 64 * 1024;
 
@@ -67,6 +68,20 @@ impl ControlClient {
 
     /// Sends one typed read operation.
     pub async fn request(&self, op: &str, extra: Value) -> Result<Value, ApiError> {
+        self.request_with_timeout(op, extra, READ_TIMEOUT).await
+    }
+
+    /// Sends one typed write operation with the writer's write budget.
+    pub async fn request_write(&self, op: &str, extra: Value) -> Result<Value, ApiError> {
+        self.request_with_timeout(op, extra, WRITE_TIMEOUT).await
+    }
+
+    async fn request_with_timeout(
+        &self,
+        op: &str,
+        extra: Value,
+        timeout: Duration,
+    ) -> Result<Value, ApiError> {
         let permit = Arc::clone(&self.permits)
             .try_acquire_owned()
             .map_err(|_| ApiError::new(ErrorCode::Busy, "web writer request budget is full"))?;
@@ -77,7 +92,7 @@ impl ControlClient {
                 object.insert(key, value);
             }
         }
-        let result = self.exchange(&request).await;
+        let result = self.exchange(&request, timeout).await;
         drop(permit);
         result
     }
@@ -149,7 +164,7 @@ impl ControlClient {
         })
     }
 
-    async fn exchange(&self, request: &Value) -> Result<Value, ApiError> {
+    async fn exchange(&self, request: &Value, timeout: Duration) -> Result<Value, ApiError> {
         let mut stream = tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(&self.socket))
             .await
             .map_err(|_| ApiError::new(ErrorCode::Timeout, "writer connect timeout"))?
@@ -165,7 +180,7 @@ impl ControlClient {
             .await
             .map_err(|_| ApiError::new(ErrorCode::Unavailable, "writer write failed"))?;
         let mut reader = BufReader::new(stream);
-        let Some(response) = read_line(&mut reader, Some(READ_TIMEOUT)).await? else {
+        let Some(response) = read_line(&mut reader, Some(timeout)).await? else {
             return Err(ApiError::new(
                 ErrorCode::Unavailable,
                 "writer closed the connection",

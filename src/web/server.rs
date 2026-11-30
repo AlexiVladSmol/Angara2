@@ -9,6 +9,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use chrono::{Duration as ChronoDuration, SecondsFormat, Utc};
 use http::header::{
     ALLOW, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, LOCATION,
     ORIGIN, RETRY_AFTER, SET_COOKIE,
@@ -22,6 +23,9 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use hyper_util::rt::TokioTimer;
+use rand_core::{OsRng, RngCore};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::{RwLock, Semaphore, broadcast, mpsc, watch};
@@ -74,6 +78,35 @@ const APP_JS: &str = r#"(() => {
   const reloadSoon = () => {
     window.clearTimeout(window.__angaraReload);
     window.__angaraReload = window.setTimeout(() => window.location.reload(), 300);
+  };
+  const formDefaults = new WeakMap();
+  document.querySelectorAll("form[data-api]").forEach((form) => {
+    const defaults = new Map();
+    for (const element of form.elements) {
+      if (["hidden", "submit", "button", "reset"].includes(element.type)) continue;
+      defaults.set(
+        element,
+        element.type === "checkbox" || element.type === "radio"
+          ? element.defaultChecked
+          : element.value,
+      );
+    }
+    formDefaults.set(form, defaults);
+  });
+  const formDraft = () => {
+    for (const form of document.querySelectorAll("form[data-api]")) {
+      if (form.contains(document.activeElement)) return true;
+      const defaults = formDefaults.get(form);
+      if (!defaults) continue;
+      for (const [element, initial] of defaults) {
+        if (element.type === "checkbox" || element.type === "radio") {
+          if (element.checked !== initial) return true;
+        } else if (element.value !== initial) {
+          return true;
+        }
+      }
+    }
+    return false;
   };
   const startFallback = () => {
     showStale("Данные устарели: поток событий закрыт, включено периодическое обновление.");
@@ -132,10 +165,20 @@ const APP_JS: &str = r#"(() => {
     const source = new EventSource(streamPath);
     watchStream(source);
     source.addEventListener("event", () => {
+      if ((screen === "users" || screen === "blocks") && formDraft()) {
+        showStale("Данные устарели: есть несохранённый черновик, обновление отложено.");
+        window.__angaraPendingDraft = true;
+        return;
+      }
       showStale("Данные устарели: получено событие, экран обновляется.");
       reloadSoon();
     });
     source.addEventListener("resync", () => {
+      if ((screen === "users" || screen === "blocks") && formDraft()) {
+        showStale("Данные устарели: требуется сверка, обновление отложено из-за черновика.");
+        window.__angaraPendingDraft = true;
+        return;
+      }
       showStale("Данные устарели: требуется сверка, экран обновляется.");
       reloadSoon();
     });
@@ -223,8 +266,148 @@ const APP_JS: &str = r#"(() => {
       if (window.__angaraPendingReload && !hasSelection()) reloadNow();
     });
   }
+
+  const result = document.getElementById("write-result");
+  const showResult = (text, ok) => {
+    if (!result) return;
+    result.textContent = text;
+    result.className = ok ? "ok" : "stale";
+    result.hidden = false;
+  };
+  const csrfFor = (form) => {
+    const input = form.querySelector('input[name="csrf"]');
+    return input ? input.value : "";
+  };
+  const formPayload = (form) => {
+    const payload = {};
+    for (const [key, value] of new FormData(form)) {
+      if (key !== "csrf") payload[key] = value;
+    }
+    return payload;
+  };
+  document.querySelectorAll("form[data-api]").forEach((form) => {
+    form.addEventListener("reset", () => {
+      window.setTimeout(() => {
+        if (window.__angaraPendingDraft) {
+          window.__angaraPendingDraft = false;
+          window.location.reload();
+        }
+      }, 0);
+    });
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const kind = form.dataset.kind || "json";
+      const payload = formPayload(form);
+      let url = form.dataset.api || "";
+      if (kind === "block") {
+        const mode = payload.mode;
+        const duration = payload.duration_seconds;
+        const untilLocal = payload.until_local;
+        delete payload.mode;
+        delete payload.duration_seconds;
+        delete payload.until_local;
+        if (mode === "permanent") {
+          payload.permanent = true;
+        } else if (mode === "duration") {
+          const seconds = Number(duration);
+          if (!Number.isFinite(seconds) || seconds <= 0) {
+            showResult("Выберите длительность блокировки.", false);
+            return;
+          }
+          payload.permanent = false;
+          payload.duration_seconds = seconds;
+        } else if (mode === "until") {
+          const parsed = new Date(untilLocal);
+          if (!untilLocal || Number.isNaN(parsed.getTime())) {
+            showResult("Укажите дату окончания блокировки.", false);
+            return;
+          }
+          payload.permanent = false;
+          payload.until = parsed.toISOString();
+        } else {
+          showResult("Выберите режим блокировки.", false);
+          return;
+        }
+      }
+      if (kind === "password") {
+        url = url.replace("{username}", encodeURIComponent(payload.username || ""));
+        delete payload.username;
+      } else {
+        url = url.replace("{username}", encodeURIComponent(payload.username || ""));
+      }
+      try {
+        const response = await fetch(url, {
+          method: "POST",
+          cache: "no-store",
+          headers: {
+            "Content-Type": "application/json",
+            "X-CSRF-Token": csrfFor(form),
+          },
+          body: JSON.stringify(payload),
+        });
+        let data = {};
+        try {
+          data = await response.json();
+        } catch (_) {}
+        form.querySelectorAll('input[type="password"]').forEach((input) => {
+          input.value = "";
+        });
+        if (response.ok && data.state && data.state !== "unknown" && data.state !== "rejected") {
+          showResult("Сохранено: " + data.state + ". Экран обновляется.", true);
+          window.setTimeout(() => window.location.reload(), 300);
+        } else {
+          const message = data.message || data.code || "операция отклонена";
+          const version = data.current_version ? " Действует версия: " + data.current_version + "." : "";
+          showResult("Не применено: " + message + "." + version, false);
+        }
+      } catch (_) {
+        form.querySelectorAll('input[type="password"]').forEach((input) => {
+          input.value = "";
+        });
+        showResult("Результат неизвестен: связь потеряна. Сверьте версию и повторите вручную.", false);
+      }
+    });
+  });
 })();
 "#;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UserWriteBody {
+    username: String,
+    password: String,
+    password_confirm: String,
+    operation_id: String,
+    expected_version: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasswordWriteBody {
+    password: String,
+    password_confirm: String,
+    operation_id: String,
+    expected_version: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BlockSetBody {
+    username: String,
+    expected_version: String,
+    #[serde(default)]
+    permanent: bool,
+    #[serde(default)]
+    until: Option<String>,
+    #[serde(default)]
+    duration_seconds: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BlockClearBody {
+    expected_version: String,
+}
 
 /// Safe web server startup error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -574,7 +757,16 @@ async fn serve_request(
     state: Arc<WebState>,
     peer: IpAddr,
 ) -> Result<Response<WebBody>, Infallible> {
-    let timeout = Duration::from_millis(state.config.limits.request_timeout_ms);
+    let path = request.uri().path();
+    let write_request = request.method() == Method::POST
+        && (matches!(path, "/api/users" | "/api/blocks")
+            || (path.starts_with("/api/users/") && path.ends_with("/password"))
+            || (path.starts_with("/api/blocks/") && path.ends_with("/clear")));
+    let timeout = if write_request {
+        Duration::from_millis(state.config.limits.request_timeout_ms).max(Duration::from_secs(80))
+    } else {
+        Duration::from_millis(state.config.limits.request_timeout_ms)
+    };
     match tokio::time::timeout(timeout, handle_request(request, state, peer)).await {
         Ok(response) => Ok(response),
         Err(_) => Ok(plain_with_retry(
@@ -627,12 +819,24 @@ async fn handle_request(
         (Method::GET, "/overview") => overview(&state, request).await,
         (Method::GET, "/routes") => routes_page(&state, &request).await,
         (Method::GET, "/connections") => connections_page(&state, &request).await,
+        (Method::GET, "/users") => users_page(&state, &request).await,
+        (Method::GET, "/blocks") => blocks_page(&state, &request).await,
         (Method::GET, "/events") => events_page(&state, &request),
         (Method::GET, "/api/session") => session_json(&state, &request),
         (Method::GET, "/api/snapshot") => snapshot_json(&state, &request).await,
         (Method::GET, "/api/status") => status_json(&state, &request).await,
         (Method::GET, "/api/connections") => connections_json(&state, &request).await,
+        (Method::GET, "/api/users") => users_json(&state, &request).await,
+        (Method::GET, "/api/blocks") => blocks_json(&state, &request).await,
         (Method::GET, "/api/events") => events(Arc::clone(&state), &request),
+        (Method::POST, "/api/users") => user_add(&state, request).await,
+        (Method::POST, path) if user_password_path(path).is_some() => {
+            user_password(&state, request).await
+        }
+        (Method::POST, "/api/blocks") => block_set(&state, request).await,
+        (Method::POST, path) if block_clear_path(path).is_some() => {
+            block_clear(&state, request).await
+        }
         (Method::GET, "/static/app.css") => static_css(),
         (Method::GET, "/static/app.js") => static_js(),
         (Method::GET, "/favicon.ico") => empty(StatusCode::NO_CONTENT),
@@ -693,6 +897,7 @@ fn query_allowed(request: &Request<Incoming>, path: &str) -> bool {
     let allowed: &[&str] = match path {
         "/api/events" | "/events" => &["cursor"],
         "/api/connections" | "/connections" => &["offset", "limit"],
+        "/api/users" | "/users" | "/api/blocks" | "/blocks" => &["query", "offset", "limit"],
         _ => return false,
     };
     let mut seen = Vec::new();
@@ -795,6 +1000,159 @@ fn page_query(request: &Request<Incoming>) -> Result<(usize, usize), ()> {
         return Err(());
     }
     Ok((offset, limit))
+}
+
+fn list_query(request: &Request<Incoming>) -> Result<(String, usize, usize), ()> {
+    let mut query = String::new();
+    let mut offset = 0_usize;
+    let mut limit = 50_usize;
+    if let Some(raw) = request.uri().query() {
+        for pair in raw.split('&') {
+            let mut parts = pair.splitn(2, '=');
+            let key = parts.next().unwrap_or_default();
+            let value = parts.next().unwrap_or_default();
+            match key {
+                "query" => query = percent_decode(value),
+                "offset" => offset = value.parse().map_err(|_| ())?,
+                "limit" => limit = value.parse().map_err(|_| ())?,
+                _ => return Err(()),
+            }
+        }
+    }
+    if !(1..=100).contains(&limit) {
+        return Err(());
+    }
+    Ok((query, offset, limit))
+}
+
+async fn users_version(state: &WebState) -> Result<String, ApiError> {
+    let snapshot = state.snapshot_value().await?;
+    Ok(snapshot
+        .get("users_version")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned())
+}
+
+fn new_operation_id() -> Option<String> {
+    let mut bytes = [0_u8; 16];
+    OsRng.try_fill_bytes(&mut bytes).ok()?;
+    let mut result = String::with_capacity(36);
+    result.push_str("web-");
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut result, "{byte:02x}");
+    }
+    Some(result)
+}
+
+fn valid_web_operation_id(value: &str) -> bool {
+    value.len() == 36
+        && value.starts_with("web-")
+        && value[4..]
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn path_param(path: &str, prefix: &str, suffix: &str) -> Option<String> {
+    let value = path.strip_prefix(prefix)?.strip_suffix(suffix)?;
+    if value.is_empty() || value.contains('/') {
+        return None;
+    }
+    Some(percent_decode(value))
+}
+
+fn user_password_path(path: &str) -> Option<String> {
+    path_param(path, "/api/users/", "/password")
+}
+
+fn block_clear_path(path: &str) -> Option<String> {
+    path_param(path, "/api/blocks/", "/clear")
+}
+
+fn url_encode(value: &str) -> String {
+    let mut result = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            result.push(char::from(byte));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut result, "%{byte:02X}");
+        }
+    }
+    result
+}
+
+fn api_json_error(status: StatusCode, code: &str, message: &str) -> Response<WebBody> {
+    let mut response = json_response(json!({"code": code, "message": message}));
+    *response.status_mut() = status;
+    response
+}
+
+fn json_content_type(request: &Request<Incoming>) -> bool {
+    request
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
+}
+
+async fn read_json_body<T: DeserializeOwned>(
+    state: &WebState,
+    request: Request<Incoming>,
+    info: &SessionInfo,
+) -> Result<T, Response<WebBody>> {
+    let Some(token) = request
+        .headers()
+        .get("x-csrf-token")
+        .and_then(|value| value.to_str().ok())
+    else {
+        return Err(api_json_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "invalid CSRF token",
+        ));
+    };
+    if !tokens_equal(token, &info.csrf) {
+        return Err(api_json_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "invalid CSRF token",
+        ));
+    }
+    if !json_content_type(&request) {
+        return Err(api_json_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "invalid_request",
+            "expected an application/json body",
+        ));
+    }
+    let body = match read_body(request, state.config.limits.max_body_bytes).await {
+        Ok(body) => body,
+        Err(BodyError::TooLarge) => {
+            return Err(api_json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "too_large",
+                "request body is too large",
+            ));
+        }
+        Err(BodyError::Invalid) => {
+            return Err(api_json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "invalid request body",
+            ));
+        }
+    };
+    let body = zeroize::Zeroizing::new(body);
+    serde_json::from_slice(&body).map_err(|_| {
+        api_json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "invalid JSON body",
+        )
+    })
 }
 
 async fn connection_data(state: &WebState, offset: usize, limit: usize) -> Result<Value, ApiError> {
@@ -1044,6 +1402,550 @@ async fn connections_page(state: &WebState, request: &Request<Incoming>) -> Resp
             state.hub().latest(),
         ),
     )
+}
+
+fn writer_error_html(error: &ApiError) -> String {
+    format!(
+        "<p class=\"state stale\">Writer недоступен: {}</p>",
+        escape_html(error.message.as_str())
+    )
+}
+
+fn hidden_write_fields(info: &SessionInfo, version: &str, operation_id: &str) -> String {
+    format!(
+        "<input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"expected_version\" value=\"{}\"><input type=\"hidden\" name=\"operation_id\" value=\"{}\">",
+        escape_html(&info.csrf),
+        escape_html(version),
+        escape_html(operation_id)
+    )
+}
+
+async fn users_page(state: &WebState, request: &Request<Incoming>) -> Response<WebBody> {
+    let Some((_, info)) = session(state, request) else {
+        return redirect("/login");
+    };
+    if info.role != Role::Admin {
+        return plain(StatusCode::FORBIDDEN, "admin role required");
+    }
+    let (query, offset, limit) = match list_query(request) {
+        Ok(query) => query,
+        Err(()) => return plain(StatusCode::BAD_REQUEST, "invalid page query"),
+    };
+    let mut body = String::from("<h1>Пользователи</h1>");
+    let version = match users_version(state).await {
+        Ok(version) => version,
+        Err(error) => {
+            body.push_str(&writer_error_html(&error));
+            return html_response(
+                StatusCode::OK,
+                page_shell("Пользователи", &info, &body, "users", state.hub().latest()),
+            );
+        }
+    };
+    let page = match state
+        .control
+        .request(
+            "users",
+            json!({"query": query, "offset": offset, "limit": limit}),
+        )
+        .await
+    {
+        Ok(page) => page,
+        Err(error) => {
+            body.push_str(&writer_error_html(&error));
+            return html_response(
+                StatusCode::OK,
+                page_shell("Пользователи", &info, &body, "users", state.hub().latest()),
+            );
+        }
+    };
+    let total = page.get("total").and_then(Value::as_u64).unwrap_or(0);
+    let users = page
+        .get("users")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    body.push_str(&format!(
+        "<form method=\"get\" action=\"/users\"><label>Поиск <input name=\"query\" value=\"{}\"></label><input type=\"hidden\" name=\"limit\" value=\"{limit}\"><button type=\"submit\">Найти</button></form>",
+        escape_html(&query)
+    ));
+    body.push_str(&format!(
+        "<p>Показано {offset}–{} из {total}. Пароли и PHC не отображаются.</p>",
+        offset.saturating_add(users.len())
+    ));
+    if users.is_empty() {
+        body.push_str("<p>Нет пользователей.</p>");
+    } else {
+        body.push_str("<table><thead><tr><th>Логин</th><th>Блокировка</th><th>До (UTC)</th><th>Осталось, с</th><th>Действие</th></tr></thead><tbody>");
+        for user in users {
+            let username = value_text(user.get("username").unwrap_or(&Value::Null));
+            body.push_str("<tr><td>");
+            body.push_str(&escape_html(&username));
+            body.push_str("</td><td>");
+            body.push_str(&escape_html(&value_text(
+                user.get("block").unwrap_or(&Value::Null),
+            )));
+            body.push_str("</td><td>");
+            body.push_str(&escape_html(&value_text(
+                user.get("blocked_until").unwrap_or(&Value::Null),
+            )));
+            body.push_str("</td><td>");
+            body.push_str(&escape_html(&value_text(
+                user.get("remaining_seconds").unwrap_or(&Value::Null),
+            )));
+            body.push_str("</td><td>");
+            if info.role == Role::Admin {
+                body.push_str(&format!(
+                    "<a href=\"/blocks?query={}\">Блокировка</a>",
+                    url_encode(&username)
+                ));
+            }
+            body.push_str("</td></tr>");
+        }
+        body.push_str("</tbody></table>");
+        let next = offset.saturating_add(limit);
+        if next < total as usize {
+            body.push_str(&format!(
+                "<p><a href=\"/users?offset={next}&limit={limit}&query={}\">Следующая страница</a></p>",
+                url_encode(&query)
+            ));
+        }
+    }
+
+    body.push_str("<h2>Создать пользователя</h2>");
+    match new_operation_id() {
+        Some(operation_id) if !version.is_empty() => {
+            body.push_str("<form data-api=\"/api/users\">");
+            body.push_str(&hidden_write_fields(&info, &version, &operation_id));
+            body.push_str("<label>Логин <input name=\"username\" autocomplete=\"username\" required></label><label>Пароль <input type=\"password\" name=\"password\" autocomplete=\"new-password\" required></label><label>Повтор пароля <input type=\"password\" name=\"password_confirm\" autocomplete=\"new-password\" required></label><button type=\"submit\">Создать</button></form>");
+        }
+        _ => body.push_str("<p class=\"state stale\">Создание недоступно: нет users_version или случайного operation_id.</p>"),
+    }
+
+    body.push_str("<h2>Сменить пароль</h2>");
+    match new_operation_id() {
+        Some(operation_id) if !version.is_empty() => {
+            body.push_str("<form data-api=\"/api/users/{username}/password\" data-kind=\"password\">");
+            body.push_str(&hidden_write_fields(&info, &version, &operation_id));
+            body.push_str("<label>Логин <input name=\"username\" autocomplete=\"username\" required></label><label>Новый пароль <input type=\"password\" name=\"password\" autocomplete=\"new-password\" required></label><label>Повтор пароля <input type=\"password\" name=\"password_confirm\" autocomplete=\"new-password\" required></label><button type=\"submit\">Сменить пароль</button></form>");
+        }
+        _ => body.push_str("<p class=\"state stale\">Смена пароля недоступна: нет users_version или случайного operation_id.</p>"),
+    }
+    body.push_str("<div id=\"write-result\" class=\"notice\" hidden></div>");
+
+    html_response(
+        StatusCode::OK,
+        page_shell("Пользователи", &info, &body, "users", state.hub().latest()),
+    )
+}
+
+async fn blocks_page(state: &WebState, request: &Request<Incoming>) -> Response<WebBody> {
+    let Some((_, info)) = session(state, request) else {
+        return redirect("/login");
+    };
+    if info.role != Role::Admin {
+        return plain(StatusCode::FORBIDDEN, "admin role required");
+    }
+    let (query, offset, limit) = match list_query(request) {
+        Ok(query) => query,
+        Err(()) => return plain(StatusCode::BAD_REQUEST, "invalid page query"),
+    };
+    let mut body = String::from("<h1>Блокировки</h1>");
+    let version = match users_version(state).await {
+        Ok(version) => version,
+        Err(error) => {
+            body.push_str(&writer_error_html(&error));
+            return html_response(
+                StatusCode::OK,
+                page_shell("Блокировки", &info, &body, "blocks", state.hub().latest()),
+            );
+        }
+    };
+    let page = match state
+        .control
+        .request(
+            "blocks",
+            json!({"query": query, "offset": offset, "limit": limit}),
+        )
+        .await
+    {
+        Ok(page) => page,
+        Err(error) => {
+            body.push_str(&writer_error_html(&error));
+            return html_response(
+                StatusCode::OK,
+                page_shell("Блокировки", &info, &body, "blocks", state.hub().latest()),
+            );
+        }
+    };
+    let total = page.get("total").and_then(Value::as_u64).unwrap_or(0);
+    let blocks = page
+        .get("blocks")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    body.push_str(&format!(
+        "<form method=\"get\" action=\"/blocks\"><label>Поиск <input name=\"query\" value=\"{}\"></label><input type=\"hidden\" name=\"limit\" value=\"{limit}\"><button type=\"submit\">Найти</button></form>",
+        escape_html(&query)
+    ));
+    body.push_str(&format!(
+        "<p>Показано {offset}–{} из {total}. Время — UTC; абсолютное время вводится в часовом поясе браузера.</p>",
+        offset.saturating_add(blocks.len())
+    ));
+    if blocks.is_empty() {
+        body.push_str("<p>Нет активных блокировок.</p>");
+    } else {
+        body.push_str("<table><thead><tr><th>Логин</th><th>Вид</th><th>До (UTC)</th><th>Осталось, с</th><th>Действие</th></tr></thead><tbody>");
+        for block in blocks {
+            let username = value_text(block.get("username").unwrap_or(&Value::Null));
+            body.push_str("<tr><td>");
+            body.push_str(&escape_html(&username));
+            body.push_str("</td><td>");
+            body.push_str(&escape_html(&value_text(
+                block.get("kind").unwrap_or(&Value::Null),
+            )));
+            body.push_str("</td><td>");
+            body.push_str(&escape_html(&value_text(
+                block.get("blocked_until").unwrap_or(&Value::Null),
+            )));
+            body.push_str("</td><td>");
+            body.push_str(&escape_html(&value_text(
+                block.get("remaining_seconds").unwrap_or(&Value::Null),
+            )));
+            body.push_str("</td><td>");
+            if !version.is_empty() {
+                body.push_str(&format!(
+                    "<form data-api=\"/api/blocks/{}/clear\" data-kind=\"clear\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"expected_version\" value=\"{}\"><button type=\"submit\">Снять</button></form>",
+                    url_encode(&username),
+                    escape_html(&info.csrf),
+                    escape_html(&version)
+                ));
+            }
+            body.push_str("</td></tr>");
+        }
+        body.push_str("</tbody></table>");
+        let next = offset.saturating_add(limit);
+        if next < total as usize {
+            body.push_str(&format!(
+                "<p><a href=\"/blocks?offset={next}&limit={limit}&query={}\">Следующая страница</a></p>",
+                url_encode(&query)
+            ));
+        }
+    }
+
+    body.push_str("<h2>Заблокировать пользователя</h2>");
+    if version.is_empty() {
+        body.push_str("<p class=\"state stale\">Блокировка недоступна: нет users_version.</p>");
+    } else {
+        body.push_str("<form data-api=\"/api/blocks\" data-kind=\"block\">");
+        body.push_str(&format!(
+            "<input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"expected_version\" value=\"{}\">",
+            escape_html(&info.csrf),
+            escape_html(&version)
+        ));
+        body.push_str(&format!(
+            "<label>Логин <input name=\"username\" value=\"{}\" autocomplete=\"username\" required></label>",
+            escape_html(&query)
+        ));
+        body.push_str("<label>Режим <select name=\"mode\"><option value=\"permanent\">Бессрочно</option><option value=\"duration\" selected>Длительность</option><option value=\"until\">До даты</option></select></label>");
+        body.push_str("<label>Длительность <select name=\"duration_seconds\"><option value=\"1800\">30 минут</option><option value=\"3600\" selected>1 час</option><option value=\"28800\">8 часов</option><option value=\"86400\">24 часа</option><option value=\"604800\">7 дней</option></select></label>");
+        body.push_str("<label>До (местное время) <input type=\"datetime-local\" name=\"until_local\"></label>");
+        body.push_str("<button type=\"submit\">Заблокировать</button></form>");
+    }
+    body.push_str("<div id=\"write-result\" class=\"notice\" hidden></div>");
+
+    html_response(
+        StatusCode::OK,
+        page_shell("Блокировки", &info, &body, "blocks", state.hub().latest()),
+    )
+}
+
+async fn users_json(state: &WebState, request: &Request<Incoming>) -> Response<WebBody> {
+    let Some((_, info)) = session(state, request) else {
+        return api_json_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "authentication required",
+        );
+    };
+    if info.role != Role::Admin {
+        return api_json_error(StatusCode::FORBIDDEN, "forbidden", "admin role required");
+    }
+    let (query, offset, limit) = match list_query(request) {
+        Ok(query) => query,
+        Err(()) => {
+            return api_json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "invalid page query",
+            );
+        }
+    };
+    match state
+        .control
+        .request(
+            "users",
+            json!({"query": query, "offset": offset, "limit": limit}),
+        )
+        .await
+    {
+        Ok(value) => json_response(value),
+        Err(error) => api_error_response(&error, info.role),
+    }
+}
+
+async fn blocks_json(state: &WebState, request: &Request<Incoming>) -> Response<WebBody> {
+    let Some((_, info)) = session(state, request) else {
+        return api_json_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "authentication required",
+        );
+    };
+    if info.role != Role::Admin {
+        return api_json_error(StatusCode::FORBIDDEN, "forbidden", "admin role required");
+    }
+    let (query, offset, limit) = match list_query(request) {
+        Ok(query) => query,
+        Err(()) => {
+            return api_json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "invalid page query",
+            );
+        }
+    };
+    match state
+        .control
+        .request(
+            "blocks",
+            json!({"query": query, "offset": offset, "limit": limit}),
+        )
+        .await
+    {
+        Ok(value) => json_response(value),
+        Err(error) => api_error_response(&error, info.role),
+    }
+}
+
+async fn user_add(state: &WebState, request: Request<Incoming>) -> Response<WebBody> {
+    let Some((_, info)) = session(state, &request) else {
+        return api_json_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "authentication required",
+        );
+    };
+    if info.role != Role::Admin {
+        return api_json_error(StatusCode::FORBIDDEN, "forbidden", "admin role required");
+    }
+    let body: UserWriteBody = match read_json_body(state, request, &info).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    if !valid_web_operation_id(&body.operation_id) {
+        return api_json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "operation_id must be web- followed by 32 lowercase hex digits",
+        );
+    }
+    let username = body.username.clone();
+    let operation_id = body.operation_id.clone();
+    let password = zeroize::Zeroizing::new(body.password);
+    let password_confirm = zeroize::Zeroizing::new(body.password_confirm);
+    if !tokens_equal(password.as_str(), password_confirm.as_str()) {
+        return api_json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "password confirmation does not match",
+        );
+    }
+    let args = json!({
+        "username": body.username,
+        "password": password.as_str(),
+        "password_confirm": password_confirm.as_str(),
+        "operation_id": operation_id,
+        "expected_version": body.expected_version,
+    });
+    match state.control.request_write("user.add", args).await {
+        Ok(value) => {
+            log_write("user.add", &value, Some(&username), Some(&operation_id));
+            json_response(value)
+        }
+        Err(error) => api_error_response(&error, info.role),
+    }
+}
+
+async fn user_password(state: &WebState, request: Request<Incoming>) -> Response<WebBody> {
+    let Some((_, info)) = session(state, &request) else {
+        return api_json_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "authentication required",
+        );
+    };
+    if info.role != Role::Admin {
+        return api_json_error(StatusCode::FORBIDDEN, "forbidden", "admin role required");
+    }
+    let Some(username) = user_password_path(request.uri().path()) else {
+        return api_json_error(StatusCode::NOT_FOUND, "not_found", "user not found");
+    };
+    let body: PasswordWriteBody = match read_json_body(state, request, &info).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    if !valid_web_operation_id(&body.operation_id) {
+        return api_json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "operation_id must be web- followed by 32 lowercase hex digits",
+        );
+    }
+    let operation_id = body.operation_id.clone();
+    let password = zeroize::Zeroizing::new(body.password);
+    let password_confirm = zeroize::Zeroizing::new(body.password_confirm);
+    if !tokens_equal(password.as_str(), password_confirm.as_str()) {
+        return api_json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "password confirmation does not match",
+        );
+    }
+    let args = json!({
+        "username": username.clone(),
+        "password": password.as_str(),
+        "password_confirm": password_confirm.as_str(),
+        "operation_id": operation_id,
+        "expected_version": body.expected_version,
+    });
+    match state.control.request_write("user.password", args).await {
+        Ok(value) => {
+            log_write(
+                "user.password",
+                &value,
+                Some(&username),
+                Some(&operation_id),
+            );
+            json_response(value)
+        }
+        Err(error) => api_error_response(&error, info.role),
+    }
+}
+
+async fn block_set(state: &WebState, request: Request<Incoming>) -> Response<WebBody> {
+    let Some((_, info)) = session(state, &request) else {
+        return api_json_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "authentication required",
+        );
+    };
+    if info.role != Role::Admin {
+        return api_json_error(StatusCode::FORBIDDEN, "forbidden", "admin role required");
+    }
+    let body: BlockSetBody = match read_json_body(state, request, &info).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    if body.permanent && (body.until.is_some() || body.duration_seconds.is_some()) {
+        return api_json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "permanent block must not carry an end time",
+        );
+    }
+    let until = if body.permanent {
+        None
+    } else if let Some(until) = body.until {
+        if body.duration_seconds.is_some() || until.trim().is_empty() {
+            return api_json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "block end time is invalid",
+            );
+        }
+        Some(until)
+    } else if let Some(seconds) = body.duration_seconds {
+        if seconds == 0 || seconds > 31_536_000 {
+            return api_json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "block duration is out of range",
+            );
+        }
+        Some(
+            (Utc::now() + ChronoDuration::seconds(seconds as i64))
+                .to_rfc3339_opts(SecondsFormat::Secs, true),
+        )
+    } else {
+        return api_json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "block end time or duration is required",
+        );
+    };
+    let username = body.username.clone();
+    let mut args = json!({
+        "username": body.username,
+        "expected_version": body.expected_version,
+        "permanent": body.permanent,
+    });
+    if let (Some(object), Some(until)) = (args.as_object_mut(), until) {
+        object.insert("until".to_owned(), Value::String(until));
+    }
+    match state.control.request_write("block.set", args).await {
+        Ok(value) => {
+            log_write("block.set", &value, Some(&username), None);
+            json_response(value)
+        }
+        Err(error) => api_error_response(&error, info.role),
+    }
+}
+
+async fn block_clear(state: &WebState, request: Request<Incoming>) -> Response<WebBody> {
+    let Some((_, info)) = session(state, &request) else {
+        return api_json_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "authentication required",
+        );
+    };
+    if info.role != Role::Admin {
+        return api_json_error(StatusCode::FORBIDDEN, "forbidden", "admin role required");
+    }
+    let Some(username) = block_clear_path(request.uri().path()) else {
+        return api_json_error(StatusCode::NOT_FOUND, "not_found", "block not found");
+    };
+    let body: BlockClearBody = match read_json_body(state, request, &info).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let args = json!({
+        "username": username.clone(),
+        "expected_version": body.expected_version,
+    });
+    match state.control.request_write("block.clear", args).await {
+        Ok(value) => {
+            log_write("block.clear", &value, Some(&username), None);
+            json_response(value)
+        }
+        Err(error) => api_error_response(&error, info.role),
+    }
+}
+
+fn log_write(op: &str, value: &Value, username: Option<&str>, operation_id: Option<&str>) {
+    let state = value
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let user = username
+        .map(safe_log_value)
+        .unwrap_or_else(|| "-".to_owned());
+    let operation = operation_id
+        .map(safe_log_value)
+        .unwrap_or_else(|| "-".to_owned());
+    eprintln!("angara-web: class={op} result={state} user={user} operation_id={operation}");
 }
 
 fn events_page(state: &WebState, request: &Request<Incoming>) -> Response<WebBody> {
@@ -1424,11 +2326,16 @@ fn static_js() -> Response<WebBody> {
 }
 
 fn page_shell(title: &str, info: &SessionInfo, body: &str, screen: &str, cursor: u64) -> String {
+    let admin_nav = if info.role == Role::Admin {
+        "<a href=\"/users\">Пользователи</a><a href=\"/blocks\">Блокировки</a>"
+    } else {
+        ""
+    };
     format!(
         r#"<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Angara · {title}</title><link rel="stylesheet" href="/static/app.css"></head>
-<body data-screen="{screen}" data-cursor="{cursor}"><header><strong>Angara</strong><nav><a href="/overview">Обзор</a><a href="/routes">Входы</a><a href="/connections">Соединения</a><a href="/events">События</a></nav>
+<body data-screen="{screen}" data-cursor="{cursor}"><header><strong>Angara</strong><nav><a href="/overview">Обзор</a><a href="/routes">Входы</a><a href="/connections">Соединения</a>{admin_nav}<a href="/events">События</a></nav>
 <span class="who">{} · {}</span><form method="post" action="/logout"><input type="hidden" name="csrf" value="{}"><button type="submit">Выйти</button></form></header>
 <main><p id="freshness" class="stale" hidden></p>{}</main><script src="/static/app.js" defer></script></body></html>"#,
         escape_html(&info.username),
@@ -1436,6 +2343,7 @@ fn page_shell(title: &str, info: &SessionInfo, body: &str, screen: &str, cursor:
         escape_html(&info.csrf),
         body,
         cursor = cursor,
+        admin_nav = admin_nav,
     )
 }
 
@@ -1516,12 +2424,11 @@ fn api_error_response(error: &ApiError, role: Role) -> Response<WebBody> {
             StatusCode::SERVICE_UNAVAILABLE
         }
         ErrorCode::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-        ErrorCode::InvalidRequest | ErrorCode::UnsupportedVersion | ErrorCode::Internal => {
-            StatusCode::BAD_GATEWAY
-        }
+        ErrorCode::InvalidRequest | ErrorCode::UnsupportedVersion => StatusCode::BAD_REQUEST,
+        ErrorCode::InvalidCandidate => StatusCode::UNPROCESSABLE_ENTITY,
+        ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         ErrorCode::NotFound => StatusCode::NOT_FOUND,
         ErrorCode::Conflict
-        | ErrorCode::InvalidCandidate
         | ErrorCode::RestartRequired
         | ErrorCode::UnknownResult
         | ErrorCode::ResyncRequired => StatusCode::CONFLICT,
@@ -2023,6 +2930,8 @@ mod tests {
             "12000",
             "connections-page",
             "__angaraPendingReload",
+            "__angaraPendingDraft",
+            "formDraft",
             "angara-connection-focus",
             "selectionchange",
             "addEventListener(\"open\"",
@@ -2046,6 +2955,23 @@ mod tests {
             Role::Observer,
         );
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn writer_validation_and_internal_errors_match_http_contract() {
+        let invalid = api_error_response(
+            &ApiError::new(ErrorCode::InvalidRequest, "bad request"),
+            Role::Admin,
+        );
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        let candidate = api_error_response(
+            &ApiError::new(ErrorCode::InvalidCandidate, "candidate"),
+            Role::Admin,
+        );
+        assert_eq!(candidate.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let internal =
+            api_error_response(&ApiError::new(ErrorCode::Internal, "internal"), Role::Admin);
+        assert_eq!(internal.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[test]
