@@ -165,6 +165,10 @@ const APP_JS: &str = r#"(() => {
     const source = new EventSource(streamPath);
     watchStream(source);
     source.addEventListener("event", () => {
+      if (window.__angaraHoldResult) {
+        showStale("Данные устарели: показан результат операции; обновите страницу вручную.");
+        return;
+      }
       if ((screen === "users" || screen === "blocks") && formDraft()) {
         showStale("Данные устарели: есть несохранённый черновик, обновление отложено.");
         window.__angaraPendingDraft = true;
@@ -174,6 +178,10 @@ const APP_JS: &str = r#"(() => {
       reloadSoon();
     });
     source.addEventListener("resync", () => {
+      if (window.__angaraHoldResult) {
+        showStale("Данные устарели: показан результат операции; обновите страницу вручную.");
+        return;
+      }
       if ((screen === "users" || screen === "blocks") && formDraft()) {
         showStale("Данные устарели: требуется сверка, обновление отложено из-за черновика.");
         window.__angaraPendingDraft = true;
@@ -278,6 +286,15 @@ const APP_JS: &str = r#"(() => {
     const input = form.querySelector('input[name="csrf"]');
     return input ? input.value : "";
   };
+  const newOperationId = () => {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    return "web-" + Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  };
+  const refreshOperationId = (form) => {
+    const input = form.querySelector('input[name="operation_id"]');
+    if (input) input.value = newOperationId();
+  };
   const formPayload = (form) => {
     const payload = {};
     for (const [key, value] of new FormData(form)) {
@@ -352,18 +369,44 @@ const APP_JS: &str = r#"(() => {
         form.querySelectorAll('input[type="password"]').forEach((input) => {
           input.value = "";
         });
+        const version = data.current_version ? " Действует версия: " + data.current_version + "." : "";
         if (data.state === "unknown" || data.code === "unknown_result") {
-          const version = data.current_version ? " Действует версия: " + data.current_version + "." : "";
+          window.__angaraHoldResult = true;
           showResult("Результат неизвестен: проверьте объект и версию, повторяйте только вручную." + version, false);
-        } else if (response.ok && data.state && data.state !== "rejected") {
-          showResult("Сохранено: " + data.state + ". Экран обновляется.", true);
+        } else if (data.state === "applied" && data.applied === true) {
+          showResult("Применено. Экран обновляется.", true);
           window.setTimeout(() => window.location.reload(), 300);
+        } else if (data.state === "saved" || data.state === "applied") {
+          window.__angaraHoldResult = true;
+          refreshOperationId(form);
+          showResult("Сохранено на диске, но не применено. Повторите проверку или примените конфигурацию." + version, false);
+        } else if (data.state === "checked") {
+          window.__angaraHoldResult = true;
+          refreshOperationId(form);
+          showResult("Проверено; изменений нет." + version, false);
+        } else if (data.state === "rejected") {
+          window.__angaraHoldResult = true;
+          refreshOperationId(form);
+          const message = data.detail || data.message || "кандидат отклонён";
+          showResult("Отклонено: " + message + "." + version, false);
+        } else if (data.state === "restart_required") {
+          window.__angaraHoldResult = true;
+          refreshOperationId(form);
+          const message = data.detail || data.message || "требуется перезапуск";
+          showResult("Требуется перезапуск; активна прежняя политика. " + message + "." + version, false);
+        } else if (data.state === "conflict" || data.code === "conflict") {
+          window.__angaraHoldResult = true;
+          refreshOperationId(form);
+          const message = data.message || "файл изменён с момента открытия формы";
+          showResult("Конфликт: " + message + "." + version, false);
         } else {
+          window.__angaraHoldResult = true;
+          refreshOperationId(form);
           const message = data.message || data.code || "операция отклонена";
-          const version = data.current_version ? " Действует версия: " + data.current_version + "." : "";
           showResult("Не применено: " + message + "." + version, false);
         }
       } catch (_) {
+        window.__angaraHoldResult = true;
         form.querySelectorAll('input[type="password"]').forEach((input) => {
           input.value = "";
         });
@@ -1771,12 +1814,30 @@ async fn user_add(state: &WebState, request: Request<Incoming>) -> Response<WebB
         "operation_id": operation_id,
         "expected_version": body.expected_version,
     });
+    let started = Instant::now();
     match state.control.request_write("user.add", args).await {
         Ok(value) => {
-            log_write("user.add", &value, Some(&username), Some(&operation_id));
+            log_write(
+                "user.add",
+                &value,
+                &info,
+                Some(&username),
+                Some(&operation_id),
+                started.elapsed().as_millis(),
+            );
             json_response(value)
         }
-        Err(error) => api_error_response(&error, info.role),
+        Err(error) => {
+            log_write_error(
+                "user.add",
+                &error,
+                &info,
+                Some(&username),
+                Some(&operation_id),
+                started.elapsed().as_millis(),
+            );
+            api_error_response(&error, info.role)
+        }
     }
 }
 
@@ -1822,17 +1883,30 @@ async fn user_password(state: &WebState, request: Request<Incoming>) -> Response
         "operation_id": operation_id,
         "expected_version": body.expected_version,
     });
+    let started = Instant::now();
     match state.control.request_write("user.password", args).await {
         Ok(value) => {
             log_write(
                 "user.password",
                 &value,
+                &info,
                 Some(&username),
                 Some(&operation_id),
+                started.elapsed().as_millis(),
             );
             json_response(value)
         }
-        Err(error) => api_error_response(&error, info.role),
+        Err(error) => {
+            log_write_error(
+                "user.password",
+                &error,
+                &info,
+                Some(&username),
+                Some(&operation_id),
+                started.elapsed().as_millis(),
+            );
+            api_error_response(&error, info.role)
+        }
     }
 }
 
@@ -1897,12 +1971,30 @@ async fn block_set(state: &WebState, request: Request<Incoming>) -> Response<Web
     if let (Some(object), Some(until)) = (args.as_object_mut(), until) {
         object.insert("until".to_owned(), Value::String(until));
     }
+    let started = Instant::now();
     match state.control.request_write("block.set", args).await {
         Ok(value) => {
-            log_write("block.set", &value, Some(&username), None);
+            log_write(
+                "block.set",
+                &value,
+                &info,
+                Some(&username),
+                None,
+                started.elapsed().as_millis(),
+            );
             json_response(value)
         }
-        Err(error) => api_error_response(&error, info.role),
+        Err(error) => {
+            log_write_error(
+                "block.set",
+                &error,
+                &info,
+                Some(&username),
+                None,
+                started.elapsed().as_millis(),
+            );
+            api_error_response(&error, info.role)
+        }
     }
 }
 
@@ -1928,27 +2020,92 @@ async fn block_clear(state: &WebState, request: Request<Incoming>) -> Response<W
         "username": username.clone(),
         "expected_version": body.expected_version,
     });
+    let started = Instant::now();
     match state.control.request_write("block.clear", args).await {
         Ok(value) => {
-            log_write("block.clear", &value, Some(&username), None);
+            log_write(
+                "block.clear",
+                &value,
+                &info,
+                Some(&username),
+                None,
+                started.elapsed().as_millis(),
+            );
             json_response(value)
         }
-        Err(error) => api_error_response(&error, info.role),
+        Err(error) => {
+            log_write_error(
+                "block.clear",
+                &error,
+                &info,
+                Some(&username),
+                None,
+                started.elapsed().as_millis(),
+            );
+            api_error_response(&error, info.role)
+        }
     }
 }
 
-fn log_write(op: &str, value: &Value, username: Option<&str>, operation_id: Option<&str>) {
-    let state = value
-        .get("state")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
+fn error_code_name(error: &ApiError) -> String {
+    serde_json::to_value(error.code)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "internal".to_owned())
+}
+
+fn write_log_line(
+    op: &str,
+    result: &str,
+    info: &SessionInfo,
+    username: Option<&str>,
+    operation_id: Option<&str>,
+    duration_ms: u128,
+) -> String {
     let user = username
         .map(safe_log_value)
         .unwrap_or_else(|| "-".to_owned());
     let operation = operation_id
         .map(safe_log_value)
         .unwrap_or_else(|| "-".to_owned());
-    eprintln!("angara-web: class={op} result={state} user={user} operation_id={operation}");
+    format!(
+        "angara-web: class={op} result={result} initiator={} role={} user={user} operation_id={operation} duration_ms={duration_ms}",
+        safe_log_value(&info.username),
+        info.role.as_str()
+    )
+}
+
+fn log_write(
+    op: &str,
+    value: &Value,
+    info: &SessionInfo,
+    username: Option<&str>,
+    operation_id: Option<&str>,
+    duration_ms: u128,
+) {
+    let state = value
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    eprintln!(
+        "{}",
+        write_log_line(op, state, info, username, operation_id, duration_ms)
+    );
+}
+
+fn log_write_error(
+    op: &str,
+    error: &ApiError,
+    info: &SessionInfo,
+    username: Option<&str>,
+    operation_id: Option<&str>,
+    duration_ms: u128,
+) {
+    let code = error_code_name(error);
+    eprintln!(
+        "{}",
+        write_log_line(op, &code, info, username, operation_id, duration_ms)
+    );
 }
 
 fn events_page(state: &WebState, request: &Request<Incoming>) -> Response<WebBody> {
@@ -2934,7 +3091,11 @@ mod tests {
             "connections-page",
             "__angaraPendingReload",
             "__angaraPendingDraft",
+            "__angaraHoldResult",
             "formDraft",
+            "refreshOperationId",
+            "Сохранено на диске",
+            "Требуется перезапуск",
             "unknown_result",
             "angara-connection-focus",
             "selectionchange",
@@ -2959,6 +3120,30 @@ mod tests {
             Role::Observer,
         );
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn write_log_line_has_initiator_role_result_and_no_secret() {
+        let info = SessionInfo {
+            username: "operator".to_owned(),
+            role: Role::Admin,
+            csrf: "csrf-token".to_owned(),
+        };
+        let line = write_log_line(
+            "user.add",
+            "conflict",
+            &info,
+            Some("carol"),
+            Some("web-0123456789abcdef0123456789abcdef"),
+            17,
+        );
+        assert!(line.contains("class=user.add"), "{line}");
+        assert!(line.contains("result=conflict"), "{line}");
+        assert!(line.contains("initiator=operator"), "{line}");
+        assert!(line.contains("role=admin"), "{line}");
+        assert!(line.contains("user=carol"), "{line}");
+        assert!(line.contains("duration_ms=17"), "{line}");
+        assert!(!line.to_ascii_lowercase().contains("password"), "{line}");
     }
 
     #[test]
