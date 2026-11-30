@@ -219,6 +219,11 @@ async fn m12_web_monitor01_pages_roles_and_connections_pages() {
     assert!(connections.text().contains("Следующая страница"));
     assert!(connections.text().contains("<td>100</td>"));
     assert!(connections.text().contains("data-screen=\"connections\""));
+    assert!(
+        connections
+            .text()
+            .contains("id=\"connections-page\" data-offset=\"0\"")
+    );
     assert!(connections.text().contains("data-connection-id=\"1\""));
     assert!(connections.text().contains("/static/app.js"));
 
@@ -234,6 +239,9 @@ async fn m12_web_monitor01_pages_roles_and_connections_pages() {
         Some("text/javascript; charset=utf-8")
     );
     assert!(js.text().contains("EventSource"));
+    assert!(js.text().contains("EventSource.CLOSED"));
+    assert!(js.text().contains("__angaraFallback"));
+    assert!(js.text().contains("connections-page"));
     assert!(js.text().contains("location.reload"));
     assert!(js.text().contains("angara-connection"));
 

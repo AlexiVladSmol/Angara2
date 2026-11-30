@@ -308,6 +308,38 @@ async fn m12_web_sse03_events_fanout_cursor_roles_and_resync() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m12_web_sse08_catch_up_overflow_resyncs() {
+    let dir = common::TempDir::new("m12-sse-catch-up");
+    let (server, address, pki, writer) =
+        setup_with(&dir, "[limits]\nsse_heartbeat_ms = 1000\nsse_queue = 2\n").await;
+    wait_for_subscriptions(&writer, 1).await;
+    let host = host(address);
+    let origin = origin(address);
+    let mut client = m12::tls_client(address, &pki.ca).await;
+    let login = m12::login(
+        &mut client,
+        &host,
+        &origin,
+        "operator",
+        m12::account_password(),
+    )
+    .await;
+    for cursor in 1..=6 {
+        writer.emit_event(cursor, "config_applied", None, None);
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // The ring has more events than the per-session queue; the stream must
+    // start with a resync instead of closing after a few events.
+    let mut sse = start_sse(address, &pki.ca, &host, &login.session_cookie, Some(0)).await;
+    let data = read_sse_until(&mut sse, "queue_overflow").await;
+    assert!(data.contains("event: resync"));
+    assert!(data.contains("\"cursor\":6"));
+
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn m12_web_sse04_writer_restart_marks_sessions_stale_and_reconnects() {
     let dir = common::TempDir::new("m12-sse-restart");
     let (server, address, pki, writer) = setup(&dir).await;

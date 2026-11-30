@@ -75,6 +75,19 @@ const APP_JS: &str = r#"(() => {
     window.clearTimeout(window.__angaraReload);
     window.__angaraReload = window.setTimeout(() => window.location.reload(), 300);
   };
+  const startFallback = () => {
+    showStale("Данные устарели: поток событий закрыт, включено периодическое обновление.");
+    if (window.__angaraFallback) return;
+    window.__angaraFallback = window.setInterval(() => {
+      if (document.visibilityState === "visible") window.location.reload();
+    }, 12000);
+  };
+  const watchStream = (source) => {
+    source.addEventListener("error", () => {
+      if (source.readyState === EventSource.CLOSED) startFallback();
+      else showStale("Данные устарели: соединение с событиями восстанавливается.");
+    });
+  };
 
   const initialCursor = document.body.dataset.cursor || "";
   const streamPath = initialCursor
@@ -83,6 +96,7 @@ const APP_JS: &str = r#"(() => {
   const list = document.getElementById("events");
   if (screen === "events" && list) {
     const source = new EventSource(streamPath);
+    watchStream(source);
     const add = (text) => {
       const item = document.createElement("li");
       item.textContent = text;
@@ -112,6 +126,7 @@ const APP_JS: &str = r#"(() => {
     // Monitoring pages refresh their server-rendered snapshot/pages after a
     // writer event. While waiting for the refreshed data, show the stale mark.
     const source = new EventSource(streamPath);
+    watchStream(source);
     source.addEventListener("event", () => {
       showStale("Данные устарели: получено событие, экран обновляется.");
       reloadSoon();
@@ -122,13 +137,30 @@ const APP_JS: &str = r#"(() => {
     });
   }
 
+  const page = document.getElementById("connections-page");
+  const pageOffset = page ? Number(page.dataset.offset || "0") : 0;
   const table = document.getElementById("connections");
-  if (table) {
-    const rows = Array.from(table.querySelectorAll("tbody tr[data-connection-id]"));
-    let selected = window.sessionStorage.getItem("angara-connection");
+  if (page || table) {
+    const rows = table
+      ? Array.from(table.querySelectorAll("tbody tr[data-connection-id]"))
+      : [];
+    const stored = window.sessionStorage.getItem("angara-connection");
+    let selection = null;
+    if (stored) {
+      try {
+        selection = JSON.parse(stored);
+      } catch (_) {
+        selection = stored;
+      }
+    }
+    if (typeof selection === "string") {
+      selection = { id: selection, offset: pageOffset };
+    }
+    const selectedId = selection && selection.id;
+    const selectedOffset = selection ? Number(selection.offset) : NaN;
     const select = (id) => {
-      selected = id;
-      window.sessionStorage.setItem("angara-connection", id);
+      selection = { id, offset: pageOffset };
+      window.sessionStorage.setItem("angara-connection", JSON.stringify(selection));
       rows.forEach((row) => row.classList.toggle("selected", row.dataset.connectionId === id));
     };
     rows.forEach((row) => {
@@ -137,13 +169,26 @@ const APP_JS: &str = r#"(() => {
       row.addEventListener("keydown", (event) => {
         if (event.key === "Enter" || event.key === " ") select(row.dataset.connectionId);
       });
-      if (row.dataset.connectionId === selected) row.classList.add("selected");
+      if (row.dataset.connectionId === selectedId && selectedOffset === pageOffset) {
+        row.classList.add("selected");
+      }
     });
     const note = document.getElementById("connection-state");
-    if (selected && !rows.some((row) => row.dataset.connectionId === selected) && note) {
+    if (
+      selectedId &&
+      selectedOffset === pageOffset &&
+      !rows.some((row) => row.dataset.connectionId === selectedId) &&
+      note
+    ) {
       note.textContent = "Выбранное соединение завершилось.";
       note.hidden = false;
     }
+  }
+
+  if (screen === "connections") {
+    window.setInterval(() => {
+      if (document.visibilityState === "visible") window.location.reload();
+    }, 5000);
   }
 })();
 "#;
@@ -902,8 +947,9 @@ async fn connections_page(state: &WebState, request: &Request<Incoming>) -> Resp
         Ok(query) => query,
         Err(()) => return plain(StatusCode::BAD_REQUEST, "invalid page query"),
     };
-    let mut body =
-        String::from("<h1>Соединения</h1><p id=\"connection-state\" class=\"stale\" hidden></p>");
+    let mut body = format!(
+        "<h1>Соединения</h1><p id=\"connections-page\" data-offset=\"{offset}\" hidden></p><p id=\"connection-state\" class=\"stale\" hidden></p>"
+    );
     match connection_data(state, offset, limit).await {
         Ok(value) => {
             let total = value.get("total").and_then(Value::as_u64).unwrap_or(0);
@@ -1160,13 +1206,23 @@ fn events(state: Arc<WebState>, request: &Request<Incoming>) -> Response<WebBody
     }
     let mut receiver = state.hub().subscribe();
     let mut last = cursor;
-    let (catch_up, resync_reason) = match state.hub().events_since(cursor) {
+    let (mut catch_up, mut resync_reason) = match state.hub().events_since(cursor) {
         Ok(events) => (events, None),
         Err(latest) => {
             last = latest;
             (Vec::new(), Some("cursor_too_old"))
         }
     };
+    // The queue also carries the retry frame. If the catch-up cannot fit,
+    // resync immediately instead of closing the stream after a few events.
+    if catch_up.len() >= state.config.limits.sse_queue {
+        last = catch_up
+            .last()
+            .map(|event| event.cursor)
+            .unwrap_or_else(|| state.hub().latest());
+        catch_up.clear();
+        resync_reason = Some("queue_overflow");
+    }
     let (sender, response_receiver) = mpsc::channel(state.config.limits.sse_queue);
     let body = SseBody {
         receiver: response_receiver,
@@ -1924,6 +1980,22 @@ fn spawn_account_reload(state: Arc<WebState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_js_has_closed_stream_fallback() {
+        for needle in [
+            "EventSource.CLOSED",
+            "__angaraFallback",
+            "setInterval",
+            "12000",
+            "connections-page",
+        ] {
+            assert!(
+                APP_JS.contains(needle),
+                "app.js is missing closed-stream fallback marker {needle:?}"
+            );
+        }
+    }
 
     #[test]
     fn writer_authorization_failure_is_not_a_web_401_or_403() {
