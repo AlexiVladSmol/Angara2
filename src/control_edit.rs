@@ -500,55 +500,62 @@ pub fn access_fragment(document: &DocumentMut, change: &AccessChange) -> String 
 pub fn access_neighbors(
     document: &DocumentMut,
     change: &AccessChange,
-    before: bool,
 ) -> (Option<String>, Option<String>) {
     let Some(access) = document.get("access").and_then(Item::as_table) else {
         return (None, None);
     };
-    let (header, tables, position) = match change {
+    let (header, tables, position, deleted) = match change {
         AccessChange::SourceAdd { .. }
         | AccessChange::SourceRemove { .. }
         | AccessChange::SourceReplace { .. }
         | AccessChange::IpDefault { .. } => return (None, None),
-        AccessChange::RuleMove { from, to } => (
-            "access.rules",
-            access.get("rules").and_then(Item::as_array_of_tables),
-            if before { *from } else { *to },
-        ),
         AccessChange::RuleCreate { index, .. } => (
             "access.rules",
             access.get("rules").and_then(Item::as_array_of_tables),
-            index.unwrap_or_else(|| {
-                access
-                    .get("rules")
-                    .and_then(Item::as_array_of_tables)
-                    .map_or(0, toml_edit::ArrayOfTables::len)
-            }),
+            index.unwrap_or(usize::MAX),
+            false,
         ),
-        AccessChange::RuleUpdate { index, .. } | AccessChange::RuleDelete { index, .. } => (
+        AccessChange::RuleUpdate { index, .. } => (
             "access.rules",
             access.get("rules").and_then(Item::as_array_of_tables),
             *index,
+            false,
         ),
-        AccessChange::IpMove { from, to } => (
-            "access.ip_rules",
-            access.get("ip_rules").and_then(Item::as_array_of_tables),
-            if before { *from } else { *to },
+        AccessChange::RuleDelete { index } => (
+            "access.rules",
+            access.get("rules").and_then(Item::as_array_of_tables),
+            *index,
+            true,
+        ),
+        AccessChange::RuleMove { to, .. } => (
+            "access.rules",
+            access.get("rules").and_then(Item::as_array_of_tables),
+            *to,
+            false,
         ),
         AccessChange::IpCreate { index, .. } => (
             "access.ip_rules",
             access.get("ip_rules").and_then(Item::as_array_of_tables),
-            index.unwrap_or_else(|| {
-                access
-                    .get("ip_rules")
-                    .and_then(Item::as_array_of_tables)
-                    .map_or(0, toml_edit::ArrayOfTables::len)
-            }),
+            index.unwrap_or(usize::MAX),
+            false,
         ),
-        AccessChange::IpUpdate { index, .. } | AccessChange::IpDelete { index, .. } => (
+        AccessChange::IpUpdate { index, .. } => (
             "access.ip_rules",
             access.get("ip_rules").and_then(Item::as_array_of_tables),
             *index,
+            false,
+        ),
+        AccessChange::IpDelete { index } => (
+            "access.ip_rules",
+            access.get("ip_rules").and_then(Item::as_array_of_tables),
+            *index,
+            true,
+        ),
+        AccessChange::IpMove { to, .. } => (
+            "access.ip_rules",
+            access.get("ip_rules").and_then(Item::as_array_of_tables),
+            *to,
+            false,
         ),
     };
     let Some(tables) = tables else {
@@ -557,7 +564,11 @@ pub fn access_neighbors(
     if tables.is_empty() {
         return (None, None);
     }
-    let position = position.min(tables.len().saturating_sub(1));
+    let position = if position == usize::MAX {
+        tables.len().saturating_sub(1)
+    } else {
+        position.min(tables.len().saturating_sub(1))
+    };
     let neighbor = |index: usize| {
         tables.get(index).map(|table| {
             let id = table.get("id").and_then(Item::as_str).unwrap_or("");
@@ -565,10 +576,17 @@ pub fn access_neighbors(
             format!("{header}[{index}]={id} ({action})")
         })
     };
-    (
-        position.checked_sub(1).and_then(neighbor),
-        neighbor(position.saturating_add(1)),
-    )
+    if deleted {
+        (
+            position.checked_sub(1).and_then(neighbor),
+            neighbor(position),
+        )
+    } else {
+        (
+            position.checked_sub(1).and_then(neighbor),
+            neighbor(position.saturating_add(1)),
+        )
+    }
 }
 
 fn push_rule_fragment(
@@ -779,33 +797,88 @@ default_egress = "system"
     }
 
     #[test]
-    fn access_neighbors_report_order_around_a_move() {
-        let text = r#"schema_version = 1
+    fn access_neighbors_report_post_edit_order() {
+        const RULES: &str = r#"schema_version = 1
 
 [access]
 
 [[access.rules]]
-id = "one"
+id = "a"
 action = "allow"
 
 [[access.rules]]
-id = "two"
+id = "b"
 action = "deny"
 
 [[access.rules]]
-id = "three"
+id = "c"
 action = "allow"
 "#;
-        let mut document = doc(text);
-        let (before, _) =
-            access_neighbors(&document, &AccessChange::RuleMove { from: 2, to: 0 }, true);
-        assert!(before.is_some());
-        apply_access_edit(&mut document, &AccessChange::RuleMove { from: 2, to: 0 }).unwrap();
-        let (_, after) =
-            access_neighbors(&document, &AccessChange::RuleMove { from: 2, to: 0 }, false);
-        assert!(after.is_some());
-        assert!(before.unwrap().contains("two"));
-        assert!(after.unwrap().contains("one"));
+        let neighbors = |change: AccessChange| {
+            let mut document = doc(RULES);
+            apply_access_edit(&mut document, &change).unwrap();
+            access_neighbors(&document, &change)
+        };
+
+        let (before, after) = neighbors(AccessChange::RuleCreate {
+            index: None,
+            rule: AccessRuleDraft {
+                id: "d".to_owned(),
+                action: "deny".to_owned(),
+                listeners: None,
+                sources: None,
+                methods: None,
+                ports: None,
+                users: None,
+                host_exact: None,
+                host_suffix: None,
+            },
+        });
+        assert_eq!(before.as_deref(), Some("access.rules[2]=c (allow)"));
+        assert_eq!(after, None);
+
+        let mut one = doc(
+            "schema_version = 1\n\n[access]\n\n[[access.rules]]\nid = \"a\"\naction = \"allow\"\n",
+        );
+        let change = AccessChange::RuleCreate {
+            index: None,
+            rule: AccessRuleDraft {
+                id: "d".to_owned(),
+                action: "deny".to_owned(),
+                listeners: None,
+                sources: None,
+                methods: None,
+                ports: None,
+                users: None,
+                host_exact: None,
+                host_suffix: None,
+            },
+        };
+        apply_access_edit(&mut one, &change).unwrap();
+        assert_eq!(
+            access_neighbors(&one, &change).0.as_deref(),
+            Some("access.rules[0]=a (allow)")
+        );
+
+        assert_eq!(
+            neighbors(AccessChange::RuleDelete { index: 1 }),
+            (
+                Some("access.rules[0]=a (allow)".to_owned()),
+                Some("access.rules[1]=c (allow)".to_owned())
+            )
+        );
+        assert_eq!(
+            neighbors(AccessChange::RuleDelete { index: 0 }),
+            (None, Some("access.rules[0]=b (deny)".to_owned()))
+        );
+        assert_eq!(
+            neighbors(AccessChange::RuleMove { from: 0, to: 2 }),
+            (Some("access.rules[1]=c (allow)".to_owned()), None)
+        );
+        assert_eq!(
+            neighbors(AccessChange::RuleMove { from: 2, to: 0 }),
+            (None, Some("access.rules[1]=a (allow)".to_owned()))
+        );
     }
 
     #[test]

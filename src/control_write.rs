@@ -803,12 +803,11 @@ impl ControlWriter {
                 ApiError::new(ErrorCode::InvalidCandidate, "config is not valid TOML")
             })?;
             let before = access_fragment(&document, &change);
-            let (neighbor_before, _) = access_neighbors(&document, &change, true);
             apply_access_edit(&mut document, &change).map_err(candidate_api)?;
             let candidate = document.to_string();
             validate_config_text(&candidate, &path).map_err(candidate_api)?;
             let after = access_fragment(&document, &change);
-            let (_, neighbor_after) = access_neighbors(&document, &change, false);
+            let (neighbor_before, neighbor_after) = access_neighbors(&document, &change);
             Ok::<_, ApiError>(AccessPreview {
                 summary,
                 before: Some(before),

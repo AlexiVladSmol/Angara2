@@ -2478,7 +2478,7 @@ async fn access_page(state: &WebState, request: &Request<Incoming>) -> Response<
         offset.saturating_add(shown)
     );
     if !version.is_empty() && !active_version.is_empty() && version != active_version {
-        body.push_str("<p class=\"state stale\">Активная политика отличается от файла на диске; индексы таблицы относятся к диску.</p>");
+        body.push_str("<p class=\"state stale\">Таблица показывает активную политику, а изменения применяются к файлу на диске; индексы могут не совпадать — сверьте «До:» в preview.</p>");
     }
     let access_snapshot = state
         .snapshot_value()

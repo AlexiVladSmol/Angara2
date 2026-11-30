@@ -286,8 +286,8 @@ API, observer 403, `user.add`, `user.password`, `operation_id`),
 `tests/m12_web_writes.rs` (conflict, unknown result, повтор с тем же
 `operation_id`, отсутствие пароля в ответах). Автоматическая часть 12.5:
 `tests/m12_web_access.rs` (admin-only `source`/`rules`/`ip_rules`, preview/apply,
-глобальные индексы move/delete, observer 403, реальные HTTP и CONNECT
-first-match через прокси/writer) и `tests/m12_web_config.rs` (observer-проекция
+глобальные индексы move/delete, observer 403, outcomes `unknown`/`conflict`/
+`restart_required`, реальные HTTP и CONNECT first-match через прокси/writer) и `tests/m12_web_config.rs` (observer-проекция
 config, `config.validate`, `config.apply` с версией/поколением,
 restart_required). Ручная часть B05/B06/B07:
 изменение из web видно в TUI и наоборот, 407/200 на реальном клиенте,

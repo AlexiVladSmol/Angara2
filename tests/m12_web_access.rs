@@ -128,7 +128,11 @@ async fn m12_web_access01_pages_sections_and_roles() {
     )
     .await;
     assert_eq!(warning.head.status, 200);
-    assert!(warning.text().contains("Активная политика отличается"));
+    assert!(
+        warning
+            .text()
+            .contains("Таблица показывает активную политику")
+    );
 
     let js = m12::get(&mut admin, &host, "/static/app.js", &[]).await;
     assert_eq!(js.head.status, 200);
@@ -326,6 +330,58 @@ async fn m12_web_access03_real_acl_apply_changes_http_and_connect_first_match() 
 
     let config = m11::ok(&socket, "config", json!({})).await;
     let version = config["disk_config_version"].as_str().unwrap().to_owned();
+    let move_down = json!({
+        "change": {"kind": "rule_move", "from": 0, "to": 1},
+        "expected_version": version
+    });
+    let response = m12::post_json(
+        &mut client,
+        &host,
+        &origin_header,
+        &login.session_cookie,
+        &login.csrf,
+        "/api/access/apply",
+        &move_down,
+    )
+    .await;
+    assert_eq!(response.head.status, 200);
+    assert_eq!(
+        http_status(proxy_address, test_origin.address, "alice", "secret").await,
+        200
+    );
+    assert_eq!(
+        connect_status(proxy_address, &test_origin.address.to_string(), "alice").await,
+        200
+    );
+
+    let config = m11::ok(&socket, "config", json!({})).await;
+    let version = config["disk_config_version"].as_str().unwrap().to_owned();
+    let move_up = json!({
+        "change": {"kind": "rule_move", "from": 1, "to": 0},
+        "expected_version": version
+    });
+    let response = m12::post_json(
+        &mut client,
+        &host,
+        &origin_header,
+        &login.session_cookie,
+        &login.csrf,
+        "/api/access/apply",
+        &move_up,
+    )
+    .await;
+    assert_eq!(response.head.status, 200);
+    assert_eq!(
+        http_status(proxy_address, test_origin.address, "alice", "secret").await,
+        403
+    );
+    assert_eq!(
+        connect_status(proxy_address, &test_origin.address.to_string(), "alice").await,
+        403
+    );
+
+    let config = m11::ok(&socket, "config", json!({})).await;
+    let version = config["disk_config_version"].as_str().unwrap().to_owned();
     let allow = json!({
         "change": {"kind": "rule_delete", "index": 0},
         "expected_version": version
@@ -459,6 +515,92 @@ async fn m12_web_access02_preview_apply_and_roles() {
     )
     .await;
     assert_eq!(response.head.status, 403);
+
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m12_web_access04_write_outcomes_are_distinct() {
+    let dir = common::TempDir::new("m12-access-outcomes");
+    let (server, address, pki, writer) = setup(&dir).await;
+    let host = host(address);
+    let origin = origin(address);
+    let mut client = m12::tls_client(address, &pki.ca).await;
+    let login = m12::login(
+        &mut client,
+        &host,
+        &origin,
+        "operator",
+        m12::account_password(),
+    )
+    .await;
+    let body = json!({
+        "change": {"kind": "rule_delete", "index": 0},
+        "expected_version": "sha256:aaaa"
+    });
+
+    writer.set_write_result(json!({
+        "state": "unknown",
+        "saved": true,
+        "generation": 42,
+        "applied": false,
+        "detail": "answer lost after possible write"
+    }));
+    let response = m12::post_json(
+        &mut client,
+        &host,
+        &origin,
+        &login.session_cookie,
+        &login.csrf,
+        "/api/access/apply",
+        &body,
+    )
+    .await;
+    assert_eq!(response.head.status, 200);
+    let value: Value = serde_json::from_slice(&response.body).expect("unknown outcome");
+    assert_eq!(value["state"], "unknown");
+
+    writer.set_write_result(json!({
+        "state": "conflict",
+        "saved": false,
+        "generation": 42,
+        "applied": false,
+        "detail": "file changed"
+    }));
+    let response = m12::post_json(
+        &mut client,
+        &host,
+        &origin,
+        &login.session_cookie,
+        &login.csrf,
+        "/api/access/apply",
+        &body,
+    )
+    .await;
+    assert_eq!(response.head.status, 409);
+    let value: Value = serde_json::from_slice(&response.body).expect("conflict outcome");
+    assert_eq!(value["state"], "conflict");
+
+    writer.set_write_result(json!({
+        "state": "restart_required",
+        "saved": false,
+        "generation": 42,
+        "applied": false,
+        "detail": "restart required"
+    }));
+    let response = m12::post_json(
+        &mut client,
+        &host,
+        &origin,
+        &login.session_cookie,
+        &login.csrf,
+        "/api/access/apply",
+        &body,
+    )
+    .await;
+    assert_eq!(response.head.status, 200);
+    let value: Value = serde_json::from_slice(&response.body).expect("restart outcome");
+    assert_eq!(value["state"], "restart_required");
 
     server.shutdown().await;
 }
