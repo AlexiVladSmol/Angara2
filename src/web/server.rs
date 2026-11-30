@@ -83,9 +83,13 @@ const APP_JS: &str = r#"(() => {
     }, 12000);
   };
   const watchStream = (source) => {
+    const reconnecting = "Данные устарели: соединение с событиями восстанавливается.";
     source.addEventListener("error", () => {
       if (source.readyState === EventSource.CLOSED) startFallback();
-      else showStale("Данные устарели: соединение с событиями восстанавливается.");
+      else showStale(reconnecting);
+    });
+    source.addEventListener("open", () => {
+      if (freshness && freshness.textContent === reconnecting) freshness.hidden = true;
     });
   };
 
@@ -186,9 +190,33 @@ const APP_JS: &str = r#"(() => {
   }
 
   if (screen === "connections") {
+    const focused = () => {
+      const active = document.activeElement;
+      return active && active !== document.body && active !== document.documentElement;
+    };
+    const hasSelection = () => {
+      const selection = window.getSelection();
+      return selection && !selection.isCollapsed;
+    };
+    const canReload = () => !focused() && !hasSelection();
+    const reloadWhenIdle = () => {
+      if (window.__angaraPendingReload && canReload()) {
+        window.__angaraPendingReload = false;
+        window.location.reload();
+      }
+    };
     window.setInterval(() => {
-      if (document.visibilityState === "visible") window.location.reload();
+      if (document.visibilityState !== "visible") return;
+      if (!canReload()) {
+        window.__angaraPendingReload = true;
+        return;
+      }
+      window.location.reload();
     }, 5000);
+    document.addEventListener("focusout", () => {
+      window.setTimeout(reloadWhenIdle, 0);
+    });
+    document.addEventListener("selectionchange", reloadWhenIdle);
   }
 })();
 "#;
@@ -1989,6 +2017,10 @@ mod tests {
             "setInterval",
             "12000",
             "connections-page",
+            "__angaraPendingReload",
+            "focusout",
+            "selectionchange",
+            "addEventListener(\"open\"",
         ] {
             assert!(
                 APP_JS.contains(needle),
