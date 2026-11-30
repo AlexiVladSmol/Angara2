@@ -24,7 +24,7 @@ use hyper_util::rt::TokioIo;
 use hyper_util::rt::TokioTimer;
 use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
-use tokio::sync::{RwLock, Semaphore, mpsc, watch};
+use tokio::sync::{RwLock, Semaphore, broadcast, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::MissedTickBehavior;
 use tokio_rustls::TlsAcceptor;
@@ -36,6 +36,7 @@ use crate::web::accounts::{AccountSet, Role};
 use crate::web::cert::{self, CertificateError};
 use crate::web::config::WebConfig;
 use crate::web::control::ControlClient;
+use crate::web::hub::{EventHub, HubMessage};
 use crate::web::session::{LoginTokens, SessionError, SessionInfo, SessionStore};
 
 const SESSION_COOKIE: &str = "__Host-angara_session";
@@ -52,16 +53,178 @@ const LOGIN_HTML: &str = r#"<!doctype html>
 <label>Логин <input name="username" autocomplete="username" required></label>
 <label>Пароль <input type="password" name="password" autocomplete="current-password" required></label>
 <button type="submit">Войти</button></form>{notice}</main></body></html>"#;
-const OVERVIEW_HTML: &str = r#"<!doctype html>
-<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Angara · обзор</title><link rel="stylesheet" href="/static/app.css"></head>
-<body><main><h1>Angara</h1><p>Вы вошли как <strong>{username}</strong> · {role}</p>
-<p>{status}</p><form method="post" action="/logout"><input type="hidden" name="csrf" value="{csrf}"><button type="submit">Выйти</button></form></main></body></html>"#;
 const CSS: &str = r#"html,body{margin:0;background:#10151b;color:#e6edf3;font:16px system-ui,sans-serif}
-main{max-width:42rem;margin:8vh auto;padding:1.5rem}label{display:block;margin:.8rem 0}
-input{display:block;width:100%;padding:.6rem;margin-top:.3rem;box-sizing:border-box}
-button{padding:.6rem 1rem;margin-top:1rem}.login{border:1px solid #33404d;border-radius:.6rem}
-a{color:#8cc8ff}.notice{color:#ffcc80}"#;
+body{max-width:70rem;margin:0 auto;padding:1rem}header{display:flex;gap:1rem;align-items:center;flex-wrap:wrap;border-bottom:1px solid #33404d;padding-bottom:.8rem}
+header nav{display:flex;gap:.7rem}header .who{margin-left:auto}main{padding-top:1rem}
+label{display:block;margin:.8rem 0}input{display:block;width:100%;padding:.6rem;margin-top:.3rem;box-sizing:border-box}
+button{padding:.6rem 1rem;margin-top:.6rem}.login{max-width:42rem;margin:8vh auto;border:1px solid #33404d;border-radius:.6rem;padding:1.5rem}
+a{color:#8cc8ff}.notice,.stale{color:#ffcc80}.ok{color:#8ee6a8}
+table{border-collapse:collapse;width:100%;margin:.5rem 0 1rem}th,td{text-align:left;border-bottom:1px solid #26313c;padding:.4rem;vertical-align:top}
+dt{font-weight:600;margin-top:.4rem}dd{margin:0 0 .4rem 1rem}ol#events{padding-left:1.2rem}
+tbody tr.selected{background:#26313c}
+"#;
+const APP_JS: &str = r#"(() => {
+  const screen = document.body.dataset.screen || "";
+  const freshness = document.getElementById("freshness");
+  const showStale = (text) => {
+    if (!freshness) return;
+    freshness.textContent = text;
+    freshness.hidden = false;
+  };
+  const reloadSoon = () => {
+    window.clearTimeout(window.__angaraReload);
+    window.__angaraReload = window.setTimeout(() => window.location.reload(), 300);
+  };
+  const startFallback = () => {
+    showStale("Данные устарели: поток событий закрыт, включено периодическое обновление.");
+    if (window.__angaraFallback) return;
+    window.__angaraFallback = window.setInterval(() => {
+      if (document.visibilityState === "visible") window.location.reload();
+    }, 12000);
+  };
+  const watchStream = (source) => {
+    const reconnecting = "Данные устарели: соединение с событиями восстанавливается.";
+    source.addEventListener("error", () => {
+      if (source.readyState === EventSource.CLOSED) startFallback();
+      else showStale(reconnecting);
+    });
+    source.addEventListener("open", () => {
+      if (freshness && freshness.textContent === reconnecting) freshness.hidden = true;
+    });
+  };
+
+  const initialCursor = document.body.dataset.cursor || "";
+  const streamPath = initialCursor
+    ? "/api/events?cursor=" + encodeURIComponent(initialCursor)
+    : "/api/events";
+  const list = document.getElementById("events");
+  if (screen === "events" && list) {
+    const source = new EventSource(streamPath);
+    watchStream(source);
+    const add = (text) => {
+      const item = document.createElement("li");
+      item.textContent = text;
+      list.prepend(item);
+      while (list.children.length > 200) list.lastElementChild.remove();
+    };
+    source.addEventListener("event", (event) => {
+      try {
+        const data = JSON.parse(event.data);
+        const parts = [String(data.cursor), data.kind, data.at, "поколение " + data.generation];
+        if (data.username) parts.push("пользователь " + data.username);
+        if (data.detail) parts.push(data.detail);
+        add(parts.join(" · "));
+        list.dataset.cursor = String(data.cursor);
+      } catch (_) {}
+    });
+    source.addEventListener("resync", (event) => {
+      try {
+        const data = JSON.parse(event.data);
+        showStale("Данные устарели: " + data.reason + ". Экран перечитывает снимок.");
+      } catch (_) {
+        showStale("Данные устарели: требуется сверка.");
+      }
+      reloadSoon();
+    });
+  } else if (screen) {
+    // Monitoring pages refresh their server-rendered snapshot/pages after a
+    // writer event. While waiting for the refreshed data, show the stale mark.
+    const source = new EventSource(streamPath);
+    watchStream(source);
+    source.addEventListener("event", () => {
+      showStale("Данные устарели: получено событие, экран обновляется.");
+      reloadSoon();
+    });
+    source.addEventListener("resync", () => {
+      showStale("Данные устарели: требуется сверка, экран обновляется.");
+      reloadSoon();
+    });
+  }
+
+  const page = document.getElementById("connections-page");
+  const pageOffset = page ? Number(page.dataset.offset || "0") : 0;
+  const table = document.getElementById("connections");
+  if (page || table) {
+    const rows = table
+      ? Array.from(table.querySelectorAll("tbody tr[data-connection-id]"))
+      : [];
+    const stored = window.sessionStorage.getItem("angara-connection");
+    let selection = null;
+    if (stored) {
+      try {
+        selection = JSON.parse(stored);
+      } catch (_) {
+        selection = stored;
+      }
+    }
+    if (typeof selection === "string") {
+      selection = { id: selection, offset: pageOffset };
+    }
+    const selectedId = selection && selection.id;
+    const selectedOffset = selection ? Number(selection.offset) : NaN;
+    const select = (id) => {
+      selection = { id, offset: pageOffset };
+      window.sessionStorage.setItem("angara-connection", JSON.stringify(selection));
+      rows.forEach((row) => row.classList.toggle("selected", row.dataset.connectionId === id));
+    };
+    rows.forEach((row) => {
+      row.tabIndex = 0;
+      row.addEventListener("click", () => select(row.dataset.connectionId));
+      row.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") select(row.dataset.connectionId);
+      });
+      if (row.dataset.connectionId === selectedId && selectedOffset === pageOffset) {
+        row.classList.add("selected");
+      }
+    });
+    const note = document.getElementById("connection-state");
+    if (
+      selectedId &&
+      selectedOffset === pageOffset &&
+      !rows.some((row) => row.dataset.connectionId === selectedId) &&
+      note
+    ) {
+      note.textContent = "Выбранное соединение завершилось.";
+      note.hidden = false;
+    }
+    const focusId = window.sessionStorage.getItem("angara-connection-focus");
+    if (focusId) {
+      window.sessionStorage.removeItem("angara-connection-focus");
+      const focusedRow = rows.find((row) => row.dataset.connectionId === focusId);
+      if (focusedRow) focusedRow.focus();
+    }
+  }
+
+  if (screen === "connections") {
+    const hasSelection = () => {
+      const selection = window.getSelection();
+      return selection && !selection.isCollapsed;
+    };
+    const saveFocus = () => {
+      const active = document.activeElement;
+      if (active && active.dataset && active.dataset.connectionId) {
+        window.sessionStorage.setItem("angara-connection-focus", active.dataset.connectionId);
+      }
+    };
+    const reloadNow = () => {
+      if (hasSelection()) {
+        window.__angaraPendingReload = true;
+        showStale("Данные устарели: обновление отложено, пока выделен текст.");
+        return;
+      }
+      saveFocus();
+      window.__angaraPendingReload = false;
+      window.location.reload();
+    };
+    window.setInterval(() => {
+      if (document.visibilityState === "visible") reloadNow();
+    }, 5000);
+    document.addEventListener("selectionchange", () => {
+      if (window.__angaraPendingReload && !hasSelection()) reloadNow();
+    });
+  }
+})();
+"#;
 
 /// Safe web server startup error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,6 +268,7 @@ pub struct WebServer {
     state: Arc<WebState>,
     shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
+    upstream: JoinHandle<()>,
 }
 
 impl WebServer {
@@ -145,12 +309,14 @@ impl WebServer {
             Arc::clone(&state),
             shutdown_rx,
         ));
+        let upstream = tokio::spawn(crate::web::upstream::run(Arc::clone(&state)));
         spawn_account_reload(Arc::clone(&state));
         Ok(Self {
             address: local,
             state,
             shutdown,
             task,
+            upstream,
         })
     }
 
@@ -168,7 +334,9 @@ impl WebServer {
     /// Stops accepting and aborts connection tasks owned by the server.
     pub async fn shutdown(mut self) {
         let _ = self.shutdown.send(true);
+        self.upstream.abort();
         let _ = (&mut self.task).await;
+        let _ = (&mut self.upstream).await;
     }
 }
 
@@ -176,15 +344,18 @@ impl Drop for WebServer {
     fn drop(&mut self) {
         let _ = self.shutdown.send(true);
         self.task.abort();
+        self.upstream.abort();
     }
 }
 
-struct WebState {
+pub(crate) struct WebState {
     config: WebConfig,
     accounts: RwLock<Option<AccountSet>>,
     sessions: SessionStore,
     login_tokens: LoginTokens,
     control: ControlClient,
+    hub: Arc<EventHub>,
+    snapshot_fetch: tokio::sync::Mutex<()>,
     verify_permits: Arc<Semaphore>,
     sse_permits: Arc<Semaphore>,
     limiter: Mutex<LoginLimiter>,
@@ -202,6 +373,8 @@ impl WebState {
                 Duration::from_millis(limits.session_absolute_ms),
             ),
             login_tokens: LoginTokens::new(LOGIN_TTL, LOGIN_TOKEN_LIMIT),
+            hub: Arc::new(EventHub::new(limits.sse_ring)),
+            snapshot_fetch: tokio::sync::Mutex::new(()),
             verify_permits: Arc::new(Semaphore::new(config.auth.max_verifying)),
             sse_permits: Arc::new(Semaphore::new(limits.max_sse)),
             limiter: Mutex::new(LoginLimiter::new(
@@ -211,6 +384,41 @@ impl WebState {
             control,
             config,
             accounts: RwLock::new(Some(accounts)),
+        }
+    }
+
+    pub(crate) fn hub(&self) -> &Arc<EventHub> {
+        &self.hub
+    }
+
+    pub(crate) fn control(&self) -> &ControlClient {
+        &self.control
+    }
+
+    pub(crate) async fn refresh_snapshot(&self) -> Result<Value, ApiError> {
+        let _guard = self.snapshot_fetch.lock().await;
+        if let Some((value, false)) = self.hub.snapshot() {
+            return Ok(value);
+        }
+        let value = self.control.snapshot().await?;
+        self.hub.install_snapshot(value.clone());
+        Ok(value)
+    }
+
+    pub(crate) async fn snapshot_value(&self) -> Result<Value, ApiError> {
+        if let Some((value, false)) = self.hub.snapshot() {
+            return Ok(value);
+        }
+        match self.refresh_snapshot().await {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                if let Some((value, _)) = self.hub.snapshot() {
+                    self.hub.mark_stale();
+                    Ok(value)
+                } else {
+                    Err(error)
+                }
+            }
         }
     }
 
@@ -417,11 +625,16 @@ async fn handle_request(
             }
         }
         (Method::GET, "/overview") => overview(&state, request).await,
+        (Method::GET, "/routes") => routes_page(&state, &request).await,
+        (Method::GET, "/connections") => connections_page(&state, &request).await,
+        (Method::GET, "/events") => events_page(&state, &request),
         (Method::GET, "/api/session") => session_json(&state, &request),
         (Method::GET, "/api/snapshot") => snapshot_json(&state, &request).await,
         (Method::GET, "/api/status") => status_json(&state, &request).await,
+        (Method::GET, "/api/connections") => connections_json(&state, &request).await,
         (Method::GET, "/api/events") => events(Arc::clone(&state), &request),
         (Method::GET, "/static/app.css") => static_css(),
+        (Method::GET, "/static/app.js") => static_js(),
         (Method::GET, "/favicon.ico") => empty(StatusCode::NO_CONTENT),
         (Method::GET | Method::POST, _) => plain(StatusCode::NOT_FOUND, "not found"),
         _ => method_not_allowed(),
@@ -477,23 +690,24 @@ fn query_allowed(request: &Request<Incoming>, path: &str) -> bool {
     if query.is_empty() {
         return true;
     }
-    if path != "/api/events" {
-        return false;
-    }
-    let mut seen_cursor = false;
+    let allowed: &[&str] = match path {
+        "/api/events" | "/events" => &["cursor"],
+        "/api/connections" | "/connections" => &["offset", "limit"],
+        _ => return false,
+    };
+    let mut seen = Vec::new();
     for pair in query.split('&') {
         let mut parts = pair.splitn(2, '=');
         let key = parts.next().unwrap_or_default();
         let value = parts.next().unwrap_or_default();
-        match key {
-            "cursor" if !seen_cursor => {
-                if value.is_empty() || value.parse::<u64>().is_err() {
-                    return false;
-                }
-                seen_cursor = true;
-            }
-            _ => return false,
+        if !allowed.contains(&key) || seen.contains(&key) || value.is_empty() {
+            return false;
         }
+        match key {
+            "cursor" | "offset" | "limit" if value.parse::<u64>().is_err() => return false,
+            _ => {}
+        }
+        seen.push(key);
     }
     true
 }
@@ -527,8 +741,17 @@ async fn snapshot_json(state: &WebState, request: &Request<Incoming>) -> Respons
     let Some((_, info)) = session(state, request) else {
         return plain(StatusCode::UNAUTHORIZED, "authentication required");
     };
-    match state.control.snapshot().await {
-        Ok(value) => json_response(project_snapshot(value, info.role)),
+    match state.snapshot_value().await {
+        Ok(value) => {
+            let stale = state.hub().status().stale;
+            let mut response = json_response(project_snapshot(value, info.role));
+            if stale {
+                response
+                    .headers_mut()
+                    .insert("x-angara-stale", HeaderValue::from_static("1"));
+            }
+            response
+        }
         Err(error) => api_error_response(&error, info.role),
     }
 }
@@ -537,8 +760,60 @@ async fn status_json(state: &WebState, request: &Request<Incoming>) -> Response<
     let Some((_, info)) = session(state, request) else {
         return plain(StatusCode::UNAUTHORIZED, "authentication required");
     };
-    match state.control.status().await {
-        Ok(value) => json_response(project_status(value, info.role)),
+    match state.snapshot_value().await {
+        Ok(snapshot) => {
+            let status = snapshot.get("status").cloned().unwrap_or_else(|| json!({}));
+            let stale = state.hub().status().stale;
+            let mut response = json_response(project_status(status, info.role));
+            if stale {
+                response
+                    .headers_mut()
+                    .insert("x-angara-stale", HeaderValue::from_static("1"));
+            }
+            response
+        }
+        Err(error) => api_error_response(&error, info.role),
+    }
+}
+
+fn page_query(request: &Request<Incoming>) -> Result<(usize, usize), ()> {
+    let mut offset = 0_usize;
+    let mut limit = 50_usize;
+    if let Some(raw) = request.uri().query() {
+        for pair in raw.split('&') {
+            let mut parts = pair.splitn(2, '=');
+            let key = parts.next().unwrap_or_default();
+            let value = parts.next().unwrap_or_default();
+            match key {
+                "offset" => offset = value.parse().map_err(|_| ())?,
+                "limit" => limit = value.parse().map_err(|_| ())?,
+                _ => return Err(()),
+            }
+        }
+    }
+    if !(1..=100).contains(&limit) {
+        return Err(());
+    }
+    Ok((offset, limit))
+}
+
+async fn connection_data(state: &WebState, offset: usize, limit: usize) -> Result<Value, ApiError> {
+    state
+        .control
+        .request("connections", json!({"offset": offset, "limit": limit}))
+        .await
+}
+
+async fn connections_json(state: &WebState, request: &Request<Incoming>) -> Response<WebBody> {
+    let Some((_, info)) = session(state, request) else {
+        return plain(StatusCode::UNAUTHORIZED, "authentication required");
+    };
+    let (offset, limit) = match page_query(request) {
+        Ok(query) => query,
+        Err(()) => return plain(StatusCode::BAD_REQUEST, "invalid page query"),
+    };
+    match connection_data(state, offset, limit).await {
+        Ok(value) => json_response(value),
         Err(error) => api_error_response(&error, info.role),
     }
 }
@@ -547,19 +822,247 @@ async fn overview(state: &WebState, request: Request<Incoming>) -> Response<WebB
     let Some((_, info)) = session(state, &request) else {
         return redirect("/login");
     };
-    let status = match state.control.status().await {
-        Ok(value) => {
-            let generation = value.get("generation").and_then(Value::as_u64).unwrap_or(0);
-            format!("writer доступен · поколение {generation}")
+    let mut body = String::from("<h1>Обзор и ресурсы</h1>");
+    match state.snapshot_value().await {
+        Ok(snapshot) => {
+            let hub = state.hub().status();
+            let snapshot = project_snapshot(snapshot, info.role);
+            let status = snapshot.get("status").unwrap_or(&Value::Null);
+            let generation = snapshot
+                .get("generation")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let cursor = snapshot
+                .get("event_cursor")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            body.push_str(&format!(
+                "<p class=\"state {}\">{}</p>",
+                if hub.stale { "stale" } else { "ok" },
+                if hub.stale {
+                    "Данные устарели: ожидается снимок writer-а."
+                } else {
+                    "Данные свежие."
+                }
+            ));
+            body.push_str(&format!(
+                "<dl><dt>Поколение</dt><dd>{generation}</dd>\
+                 <dt>Событие</dt><dd>{cursor}</dd>\
+                 <dt>Writer</dt><dd>{}</dd>",
+                if hub.connected {
+                    "подключён"
+                } else {
+                    "недоступен"
+                }
+            ));
+            if let Some(instance) = snapshot.get("instance_id").and_then(Value::as_str) {
+                body.push_str(&format!(
+                    "<dt>Instance</dt><dd>{}</dd>",
+                    escape_html(instance)
+                ));
+            }
+            if let Some(error) = hub.last_error {
+                body.push_str(&format!("<dt>Ошибка</dt><dd>{}</dd>", escape_html(error)));
+            }
+            if let Some(age) = hub.last_event_age_ms {
+                body.push_str(&format!("<dt>Последнее событие</dt><dd>{age} ms</dd>"));
+            }
+            body.push_str("</dl>");
+            body.push_str("<h2>Счётчики</h2>");
+            body.push_str(&render_value_table(
+                snapshot.get("counters").unwrap_or(&Value::Null),
+            ));
+            body.push_str("<h2>Лимиты</h2>");
+            body.push_str(&render_value_table(
+                snapshot.get("limits").unwrap_or(&Value::Null),
+            ));
+            body.push_str("<h2>Ресурсы</h2>");
+            body.push_str(&render_value_table(status));
         }
-        Err(_) => "writer недоступен".to_owned(),
+        Err(error) => {
+            body.push_str(&format!(
+                "<p class=\"state stale\">Writer недоступен: {}</p>",
+                escape_html(error.message.as_str())
+            ));
+        }
+    }
+    html_response(
+        StatusCode::OK,
+        page_shell("Обзор", &info, &body, "overview", state.hub().latest()),
+    )
+}
+
+async fn routes_page(state: &WebState, request: &Request<Incoming>) -> Response<WebBody> {
+    let Some((_, info)) = session(state, request) else {
+        return redirect("/login");
     };
-    let html = OVERVIEW_HTML
-        .replace("{username}", &escape_html(&info.username))
-        .replace("{role}", info.role.as_str())
-        .replace("{status}", &escape_html(&status))
-        .replace("{csrf}", &escape_html(&info.csrf));
-    html_response(StatusCode::OK, html)
+    let mut body = String::from("<h1>Входы и маршруты</h1>");
+    match state.snapshot_value().await {
+        Ok(snapshot) => {
+            let snapshot = project_snapshot(snapshot, info.role);
+            let status = snapshot.get("status").unwrap_or(&Value::Null);
+            body.push_str("<h2>Входы</h2>");
+            if let Some(listeners) = status.get("listeners").and_then(Value::as_array) {
+                body.push_str("<table><thead><tr><th>ID</th><th>Транспорт</th><th>Bind</th></tr></thead><tbody>");
+                for listener in listeners {
+                    body.push_str("<tr><td>");
+                    body.push_str(&escape_html(
+                        listener.get("id").and_then(Value::as_str).unwrap_or(""),
+                    ));
+                    body.push_str("</td><td>");
+                    body.push_str(&escape_html(
+                        listener
+                            .get("transport")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                    ));
+                    body.push_str("</td><td>");
+                    body.push_str(&escape_html(
+                        listener.get("bind").and_then(Value::as_str).unwrap_or("—"),
+                    ));
+                    body.push_str("</td></tr>");
+                }
+                body.push_str("</tbody></table>");
+            } else {
+                body.push_str("<p>Нет данных о входах.</p>");
+            }
+            body.push_str("<h2>Egress</h2>");
+            if let Some(egress) = status.get("egress").and_then(Value::as_array) {
+                body.push_str("<table><thead><tr><th>ID</th><th>Режим</th><th>Bind IP</th></tr></thead><tbody>");
+                for entry in egress {
+                    body.push_str("<tr><td>");
+                    body.push_str(&escape_html(
+                        entry.get("id").and_then(Value::as_str).unwrap_or(""),
+                    ));
+                    body.push_str("</td><td>");
+                    body.push_str(&escape_html(
+                        entry.get("mode").and_then(Value::as_str).unwrap_or(""),
+                    ));
+                    body.push_str("</td><td>");
+                    body.push_str(&escape_html(
+                        entry.get("bind_ip").and_then(Value::as_str).unwrap_or("—"),
+                    ));
+                    body.push_str("</td></tr>");
+                }
+                body.push_str("</tbody></table>");
+            } else {
+                body.push_str("<p>Нет данных об egress.</p>");
+            }
+            body.push_str("<h2>Маршрутизация</h2>");
+            body.push_str(&render_value_table(
+                snapshot.get("routing").unwrap_or(&Value::Null),
+            ));
+        }
+        Err(error) => {
+            body.push_str(&format!(
+                "<p class=\"state stale\">Writer недоступен: {}</p>",
+                escape_html(error.message.as_str())
+            ));
+        }
+    }
+    html_response(
+        StatusCode::OK,
+        page_shell(
+            "Входы и маршруты",
+            &info,
+            &body,
+            "routes",
+            state.hub().latest(),
+        ),
+    )
+}
+
+async fn connections_page(state: &WebState, request: &Request<Incoming>) -> Response<WebBody> {
+    let Some((_, info)) = session(state, request) else {
+        return redirect("/login");
+    };
+    let (offset, limit) = match page_query(request) {
+        Ok(query) => query,
+        Err(()) => return plain(StatusCode::BAD_REQUEST, "invalid page query"),
+    };
+    let mut body = format!(
+        "<h1>Соединения</h1><p id=\"connections-page\" data-offset=\"{offset}\" hidden></p><p id=\"connection-state\" class=\"stale\" hidden></p>"
+    );
+    match connection_data(state, offset, limit).await {
+        Ok(value) => {
+            let total = value.get("total").and_then(Value::as_u64).unwrap_or(0);
+            let rows = value
+                .get("connections")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            body.push_str(&format!(
+                "<p>Показано {offset}–{} из {total}. Закрытие соединения в API v1 отсутствует.</p>",
+                offset.saturating_add(rows.len())
+            ));
+            if rows.is_empty() {
+                body.push_str("<p>Нет активных соединений.</p>");
+            } else {
+                body.push_str("<table id=\"connections\"><thead><tr><th>ID</th><th>Вход</th><th>Транспорт</th><th>Состояние</th><th>Длительность</th><th>Запросы</th></tr></thead><tbody>");
+                for row in rows {
+                    let id = value_text(row.get("id").unwrap_or(&Value::Null));
+                    body.push_str(&format!("<tr data-connection-id=\"{}\">", escape_html(&id)));
+                    for field in [
+                        "id",
+                        "listener",
+                        "transport",
+                        "state",
+                        "duration_ms",
+                        "requests",
+                    ] {
+                        body.push_str("<td>");
+                        body.push_str(&escape_html(&value_text(
+                            row.get(field).unwrap_or(&Value::Null),
+                        )));
+                        body.push_str("</td>");
+                    }
+                    body.push_str("</tr>");
+                }
+                body.push_str("</tbody></table>");
+                let next = offset.saturating_add(limit);
+                if next < total as usize {
+                    body.push_str(&format!(
+                        "<p><a href=\"/connections?offset={next}&limit={limit}\">Следующая страница</a></p>"
+                    ));
+                }
+            }
+        }
+        Err(error) => {
+            body.push_str(&format!(
+                "<p class=\"state stale\">Writer недоступен: {}</p>",
+                escape_html(error.message.as_str())
+            ));
+        }
+    }
+    html_response(
+        StatusCode::OK,
+        page_shell(
+            "Соединения",
+            &info,
+            &body,
+            "connections",
+            state.hub().latest(),
+        ),
+    )
+}
+
+fn events_page(state: &WebState, request: &Request<Incoming>) -> Response<WebBody> {
+    let Some((_, info)) = session(state, request) else {
+        return redirect("/login");
+    };
+    let cursor = sse_cursor(request).unwrap_or_else(|| {
+        state
+            .hub()
+            .replay_cursor(state.config.limits.sse_queue.saturating_sub(1))
+    });
+    let body = format!(
+        "<h1>События</h1><p>Лента ограничена; при разрыве или устаревшем курсоре панель запросит снимок.</p>\
+         <ol id=\"events\" data-cursor=\"{cursor}\"></ol>"
+    );
+    html_response(
+        StatusCode::OK,
+        page_shell("События", &info, &body, "events", cursor),
+    )
 }
 
 async fn login_page(
@@ -718,8 +1221,15 @@ async fn logout(state: &WebState, request: Request<Incoming>) -> Response<WebBod
 }
 
 fn events(state: Arc<WebState>, request: &Request<Incoming>) -> Response<WebBody> {
-    let Some((id, _info)) = session(state.as_ref(), request) else {
+    let Some((id, info)) = session(state.as_ref(), request) else {
         return plain(StatusCode::UNAUTHORIZED, "authentication required");
+    };
+    let cursor = match requested_cursor(request) {
+        Ok(Some(cursor)) => cursor,
+        Ok(None) => state
+            .hub()
+            .replay_cursor(state.config.limits.sse_queue.saturating_sub(1)),
+        Err(()) => return plain(StatusCode::BAD_REQUEST, "invalid event cursor"),
     };
     let Ok(permit) = Arc::clone(&state.sse_permits).try_acquire_owned() else {
         return plain_with_retry(StatusCode::TOO_MANY_REQUESTS, "SSE limit reached", 5);
@@ -727,26 +1237,64 @@ fn events(state: Arc<WebState>, request: &Request<Incoming>) -> Response<WebBody
     if !state.sessions.begin_sse(&id) {
         return plain_with_retry(StatusCode::TOO_MANY_REQUESTS, "SSE already open", 5);
     }
-    let (sender, receiver) = mpsc::channel(state.config.limits.sse_queue);
+    let mut receiver = state.hub().subscribe();
+    let mut last = cursor;
+    let (mut catch_up, mut resync_reason) = match state.hub().events_since(cursor) {
+        Ok(events) => (events, None),
+        Err(latest) => {
+            last = latest;
+            (Vec::new(), Some("cursor_too_old"))
+        }
+    };
+    // The queue also carries the retry frame. If the catch-up cannot fit,
+    // resync immediately instead of closing the stream after a few events.
+    if catch_up.len() >= state.config.limits.sse_queue {
+        last = catch_up
+            .last()
+            .map(|event| event.cursor)
+            .unwrap_or_else(|| state.hub().latest());
+        catch_up.clear();
+        resync_reason = Some("queue_overflow");
+    }
+    let (sender, response_receiver) = mpsc::channel(state.config.limits.sse_queue);
     let body = SseBody {
-        receiver,
+        receiver: response_receiver,
         state: Arc::clone(&state),
         session_id: id.clone(),
     };
     let heartbeat = state.config.limits.sse_heartbeat_ms;
     let task_state = Arc::clone(&state);
+    let role = info.role;
     tokio::spawn(async move {
         let _permit = permit;
+        if sender
+            .try_send(Bytes::from_static(b"retry: 3000\n\n"))
+            .is_err()
+        {
+            return;
+        }
+        if let Some(reason) = resync_reason {
+            let _ = sender.try_send(Bytes::from(sse_resync(last, reason)));
+        }
+        for event in catch_up {
+            last = event.cursor;
+            let data = sse_event(event, role);
+            if sender.try_send(Bytes::from(data)).is_err() {
+                return;
+            }
+        }
         let mut heartbeat = tokio::time::interval(Duration::from_millis(heartbeat));
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        // Skip Tokio's immediate first tick so a queued retry/catch-up frame
+        // has a chance to be consumed before a keepalive is enqueued.
+        heartbeat.reset();
         let mut validity = tokio::time::interval(Duration::from_secs(1));
         validity.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = heartbeat.tick() => {
                     if sender
-                        .send(Bytes::from_static(b": keepalive\n\n"))
-                        .await
+                        .try_send(Bytes::from_static(b": keepalive\n\n"))
                         .is_err()
                     {
                         break;
@@ -757,6 +1305,33 @@ fn events(state: Arc<WebState>, request: &Request<Incoming>) -> Response<WebBody
                         break;
                     }
                 }
+                message = receiver.recv() => match message {
+                    Ok(HubMessage::Event(event)) => {
+                        if event.cursor <= last {
+                            continue;
+                        }
+                        last = event.cursor;
+                        let data = sse_event(event, role);
+                        if sender.try_send(Bytes::from(data)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(HubMessage::Resync { cursor, reason }) => {
+                        last = cursor;
+                        if sender
+                            .try_send(Bytes::from(sse_resync(cursor, reason)))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let _ = sender
+                            .try_send(Bytes::from(sse_resync(last, "queue_overflow")));
+                        break;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
             }
         }
     });
@@ -768,6 +1343,56 @@ fn events(state: Arc<WebState>, request: &Request<Incoming>) -> Response<WebBody
     headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
     apply_security_headers(headers);
     response
+}
+
+fn requested_cursor(request: &Request<Incoming>) -> Result<Option<u64>, ()> {
+    if let Some(value) = request.headers().get("last-event-id") {
+        let value = value.to_str().map_err(|_| ())?;
+        return value.parse::<u64>().map(Some).map_err(|_| ());
+    }
+    if let Some(query) = request.uri().query() {
+        for pair in query.split('&') {
+            let mut parts = pair.splitn(2, '=');
+            if parts.next() == Some("cursor") {
+                return parts
+                    .next()
+                    .unwrap_or_default()
+                    .parse::<u64>()
+                    .map(Some)
+                    .map_err(|_| ());
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn sse_cursor(request: &Request<Incoming>) -> Option<u64> {
+    requested_cursor(request).ok().flatten()
+}
+
+fn sse_event(event: crate::control_protocol::Event, role: Role) -> String {
+    let value = event_value(event, role);
+    format!(
+        "id: {}\nevent: event\ndata: {}\n\n",
+        value.get("cursor").and_then(Value::as_u64).unwrap_or(0),
+        serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_owned())
+    )
+}
+
+fn sse_resync(cursor: u64, reason: &'static str) -> String {
+    format!(
+        "event: resync\ndata: {}\n\n",
+        serde_json::to_string(&json!({"reason": reason, "cursor": cursor}))
+            .unwrap_or_else(|_| "{}".to_owned())
+    )
+}
+
+fn event_value(event: crate::control_protocol::Event, role: Role) -> Value {
+    let raw = serde_json::to_value(event).unwrap_or(Value::Null);
+    if role == Role::Admin {
+        return raw;
+    }
+    allow_fields(&raw, &["cursor", "kind", "at", "generation"])
 }
 
 fn static_css() -> Response<WebBody> {
@@ -782,6 +1407,63 @@ fn static_css() -> Response<WebBody> {
         HeaderValue::from_static("public, max-age=31536000, immutable"),
     );
     response
+}
+
+fn static_js() -> Response<WebBody> {
+    let mut response = Response::new(full_body(Bytes::from_static(APP_JS.as_bytes())));
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/javascript; charset=utf-8"),
+    );
+    response.headers_mut().insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=31536000, immutable"),
+    );
+    response
+}
+
+fn page_shell(title: &str, info: &SessionInfo, body: &str, screen: &str, cursor: u64) -> String {
+    format!(
+        r#"<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Angara · {title}</title><link rel="stylesheet" href="/static/app.css"></head>
+<body data-screen="{screen}" data-cursor="{cursor}"><header><strong>Angara</strong><nav><a href="/overview">Обзор</a><a href="/routes">Входы</a><a href="/connections">Соединения</a><a href="/events">События</a></nav>
+<span class="who">{} · {}</span><form method="post" action="/logout"><input type="hidden" name="csrf" value="{}"><button type="submit">Выйти</button></form></header>
+<main><p id="freshness" class="stale" hidden></p>{}</main><script src="/static/app.js" defer></script></body></html>"#,
+        escape_html(&info.username),
+        info.role.as_str(),
+        escape_html(&info.csrf),
+        body,
+        cursor = cursor,
+    )
+}
+
+fn render_value_table(value: &Value) -> String {
+    let Some(object) = value.as_object() else {
+        return "<p>Нет данных.</p>".to_owned();
+    };
+    let mut table = String::from("<table><tbody>");
+    for (key, value) in object {
+        table.push_str("<tr><th>");
+        table.push_str(&escape_html(key));
+        table.push_str("</th><td>");
+        table.push_str(&escape_html(&value_text(value)));
+        table.push_str("</td></tr>");
+    }
+    table.push_str("</tbody></table>");
+    table
+}
+
+fn value_text(value: &Value) -> String {
+    match value {
+        Value::Null => "—".to_owned(),
+        Value::String(text) => text.clone(),
+        Value::Bool(value) => value.to_string(),
+        Value::Number(value) => value.to_string(),
+        Value::Array(values) => values.iter().map(value_text).collect::<Vec<_>>().join(", "),
+        Value::Object(_) => serde_json::to_string(value).unwrap_or_else(|_| "—".to_owned()),
+    }
 }
 
 fn html_response(status: StatusCode, html: String) -> Response<WebBody> {
@@ -1331,6 +2013,26 @@ fn spawn_account_reload(state: Arc<WebState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_js_has_closed_stream_fallback() {
+        for needle in [
+            "EventSource.CLOSED",
+            "__angaraFallback",
+            "setInterval",
+            "12000",
+            "connections-page",
+            "__angaraPendingReload",
+            "angara-connection-focus",
+            "selectionchange",
+            "addEventListener(\"open\"",
+        ] {
+            assert!(
+                APP_JS.contains(needle),
+                "app.js is missing closed-stream fallback marker {needle:?}"
+            );
+        }
+    }
 
     #[test]
     fn writer_authorization_failure_is_not_a_web_401_or_403() {
