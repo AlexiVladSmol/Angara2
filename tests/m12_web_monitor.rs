@@ -85,11 +85,17 @@ async fn m12_web_monitor02_event_marks_snapshot_stale_and_refreshes_once() {
     writer.set_snapshot(updated);
     let before = writer.snapshot_calls();
     writer.emit_event(8, "config_applied", None, None);
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    let refreshed = m12::get(&mut client, &host, "/api/snapshot", &[("Cookie", &cookie)]).await;
-    assert_eq!(refreshed.head.status, 200);
-    let refreshed: Value = serde_json::from_slice(&refreshed.body).expect("snapshot JSON");
-    assert_eq!(refreshed["generation"], 43);
+    let mut refreshed = Value::Null;
+    for _ in 0..100 {
+        let response = m12::get(&mut client, &host, "/api/snapshot", &[("Cookie", &cookie)]).await;
+        assert_eq!(response.head.status, 200);
+        refreshed = serde_json::from_slice(&response.body).expect("snapshot JSON");
+        if refreshed["generation"] == 43 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(refreshed["generation"], 43, "{refreshed}");
     assert_eq!(refreshed["config_version"], "sha256:cccc");
     assert_eq!(writer.snapshot_calls() - before, 1);
 

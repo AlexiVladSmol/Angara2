@@ -26,7 +26,8 @@ use crate::auth::{self, MAX_USERS_FILE_BYTES, UsersSnapshot, is_valid_username};
 use crate::config::{Config, ConfigError, MAX_CONFIG_BYTES};
 use crate::control::ReloadOutcome;
 use crate::control_edit::{
-    UsersEdit, access_change_summary, access_fragment, apply_access_edit, apply_users_edit,
+    UsersEdit, access_change_summary, access_fragment, access_neighbors, apply_access_edit,
+    apply_users_edit,
 };
 use crate::control_files::{CandidateError, FileErrorKind, edit_locked, read_checked};
 use crate::control_protocol::{
@@ -806,12 +807,13 @@ impl ControlWriter {
             let candidate = document.to_string();
             validate_config_text(&candidate, &path).map_err(candidate_api)?;
             let after = access_fragment(&document, &change);
+            let (neighbor_before, neighbor_after) = access_neighbors(&document, &change);
             Ok::<_, ApiError>(AccessPreview {
                 summary,
                 before: Some(before),
                 after: Some(after),
-                neighbor_before: None,
-                neighbor_after: None,
+                neighbor_before,
+                neighbor_after,
                 valid: true,
             })
         })

@@ -205,6 +205,8 @@ Web-служба работает от отдельного UID `angara-web`, в
 
 С 12.4 администратор управляет proxy users и блокировками через web: `user.add`, `user.password`, `block.set`, `block.clear` с `expected_version` и `operation_id` для паролей. Web не читает `/etc/angara`; все операции идут через публичный writer-сокет, а `users_saved`/`block_expired`/`config_applied` синхронизируют TUI и страницы. Пароли не попадают в URL, журналы и SSE; конфликт версий и неизвестный результат показываются без автоматической перезаписи.
 
+С 12.5 web-администратор редактирует ACL через типизированные `access.preview`/`access.apply` и проверяет/применяет конфигурацию через `config.validate`/`config.apply` с `expected_version`/`expected_generation`. Preview и apply используют один и тот же `AccessChange`; конфликт версии не перезаписывает TOML. Наблюдатель видит только проекцию config без путей/detail и не получает ACL source/rules. Рестарт прокси из браузера отсутствует; `restart_required` и `unknown` показываются как отдельные состояния.
+
 Контракт управления допускает status, ограниченные metrics/events, check_config и apply_config с ожидаемым поколением, чтобы два клиента не перезаписывали изменения. Перезапуск процесса, немедленный отзыв туннелей и ротация сертификатов не становятся обещанными командами UI до реализации соответствующих операций ядра.
 
 ## 12. Parent proxy и HTTP cache
