@@ -289,7 +289,11 @@ API, observer 403, `user.add`, `user.password`, `operation_id`),
 глобальные индексы move/delete, observer 403, outcomes `unknown`/`conflict`/
 `restart_required`, реальные HTTP и CONNECT first-match через прокси/writer) и `tests/m12_web_config.rs` (observer-проекция
 config, `config.validate`, `config.apply` с версией/поколением,
-restart_required). Ручная часть B05/B06/B07:
+restart_required). Упаковка 12.6 проверяется `tests/m12/install.sh`
+(статики CSS/JS в release-архиве и манифесте, staging, выключенная служба)
+и `tests/m12/systemd_web.sh` (версионированные URL, enable/disable,
+изоляция, повторная установка с сохранением web-конфига/TLS/учёток/enable).
+Ручная часть B05/B06/B07:
 изменение из web видно в TUI и наоборот, 407/200 на реальном клиенте,
 восстановление после конфликта. Ручная часть: Firefox и Chromium через SSH-туннель, доверенный TLS,
 широкое/узкое окно, клавиатура, блокировка, ACL preview и восстановление

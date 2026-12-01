@@ -790,7 +790,7 @@ sudo -u nobody test -r /run/angara/control.sock && echo unexpected
 Раздел описывает реализованную в 12.2 службу `angara-web.service`.
 Полный контракт — [M12_WEB](tasks/M12_WEB.md). Панель обязательна для M12,
 но остаётся выключенной по умолчанию; её сбой не затрагивает proxy/TUI.
-Экраны users/blocks/ACL/config и SSE-лента событий появятся в 12.3–12.5.
+Экраны мониторинга, users/blocks, ACL/config и SSE-лента реализованы в 12.3–12.5.
 
 ### 13.1. Установка и включение
 
@@ -798,10 +798,15 @@ sudo -u nobody test -r /run/angara/control.sock && echo unexpected
 фактическим членством в группах `angara` и `angara-admin`, каталоги
 `/etc/angara-web` и `/etc/angara-web/tls` (`0750 root:angara-web`) и unit
 `angara-web.service`. Служба не включается и не запускается автоматически.
-Повторная установка сохраняет конфигурацию, TLS, учётки и состояние
-`enabled`. `angaractl install/upgrade/activate/recover` вызывает
-`install.sh --ensure-web-runtime` и создаёт эти пользователя и каталоги на
-пути активации; архив M12 без такой поддержки требует полного `install.sh`
+Повторная установка, `angaractl upgrade` и `angaractl rollback` сохраняют
+`/etc/angara-web/web.toml`, TLS, web-учётки и состояние `enabled`: выключенная
+панель остаётся выключенной, включённая — включённой. `angaractl status`
+показывает `web_service`, `web_active_state`, `web_unit_state` и путь
+журнала. Статические CSS/JS входят в release archive в
+`share/angara-web/static/`, встроены в бинарник и отдаются с версионированным
+URL; npm/CDN на стенде не нужны. `angaractl install/upgrade/activate/recover`
+вызывает `install.sh --ensure-web-runtime` и создаёт пользователя и каталоги
+на пути активации; архив M12 без такой поддержки требует полного `install.sh`
 до включения web.
 
 IP и порт задаются в `/etc/angara-web/web.toml` (`0640

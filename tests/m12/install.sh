@@ -42,6 +42,19 @@ grep -q '^staged_under=' "$TMP/install.txt" || fail "installer did not report st
 grep -q '^unit_changed=1$' "$TMP/install.txt" || fail "installer did not install units"
 
 [ -f "$DEST/etc/systemd/system/angara-web.service" ] || fail "staged web unit is missing"
+STATIC_CSS=$(find "$DEST/opt/angara/releases" -path '*/share/angara-web/static/app.css' -print -quit)
+STATIC_JS=$(find "$DEST/opt/angara/releases" -path '*/share/angara-web/static/app.js' -print -quit)
+[ -f "$STATIC_CSS" ] || fail "staged static app.css is missing"
+[ -f "$STATIC_JS" ] || fail "staged static app.js is missing"
+[ ! -L "$STATIC_CSS" ] && [ ! -L "$STATIC_JS" ] || fail "staged static assets are symlinks"
+assert_eq "$(stat -c '%a' "$STATIC_CSS")" "644" "static CSS mode"
+assert_eq "$(stat -c '%a' "$STATIC_JS")" "644" "static JS mode"
+MANIFEST=$(find "$DEST/opt/angara/releases" -name manifest.json -print -quit)
+[ -f "$MANIFEST" ] || fail "staged manifest is missing"
+grep -q 'share/angara-web/static/app.css' "$MANIFEST" \
+    || fail "manifest does not include static CSS"
+grep -q 'share/angara-web/static/app.js' "$MANIFEST" \
+    || fail "manifest does not include static JS"
 [ -d "$DEST/etc/angara-web" ] || fail "staged web config directory is missing"
 [ -d "$DEST/etc/angara-web/tls" ] || fail "staged web TLS directory is missing"
 [ ! -e "$DEST/etc/angara-web/accounts.toml" ] || fail "installer created web accounts"
