@@ -398,8 +398,8 @@ if [ -n "${M12_ARCHIVE:-}" ]; then
         fail "repeat install started the web unit"
     fi
 
-    # Enabled state and web data survive a repeat install (the activation path
-    # used by angaractl upgrade/rollback).
+    # Enabled state and web data survive a full repeat install.  The angaractl
+    # upgrade/rollback path is covered by tests/m08/upgrade.sh.
     systemctl enable "$UNIT" >/dev/null
     systemctl start "$UNIT"
     wait_web_active
