@@ -353,9 +353,10 @@ sudo /usr/local/sbin/angaractl rollback --confirm
 
 Откат переключает `current` на предыдущий release-каталог, восстанавливает
 unit/служебный скрипт выбранной версии, запускает сервис и проверяет запрос.
-Настройки, users-файл и TLS не перезаписываются. Если между остановкой и
-запуском произошло прерывание, повторите `upgrade` или выполните
-`angaractl recover`.
+Настройки, users-файл и TLS не перезаписываются. Активная web-панель
+перезапускается вместе с новым release; откат на релиз без
+`angara-web.service` описан в §13.1. Если между остановкой и запуском
+произошло прерывание, повторите `upgrade` или выполните `angaractl recover`.
 
 **Перед откатом на M10** снимите все временные блокировки новым бинарником
 (users-файл вернётся к `version = 1`) или восстановите users-файл из
@@ -798,16 +799,31 @@ sudo -u nobody test -r /run/angara/control.sock && echo unexpected
 фактическим членством в группах `angara` и `angara-admin`, каталоги
 `/etc/angara-web` и `/etc/angara-web/tls` (`0750 root:angara-web`) и unit
 `angara-web.service`. Служба не включается и не запускается автоматически.
-Повторная установка, `angaractl upgrade` и `angaractl rollback` сохраняют
-`/etc/angara-web/web.toml`, TLS, web-учётки и состояние `enabled`: выключенная
-панель остаётся выключенной, включённая — включённой. `angaractl status`
-показывает `web_service`, `web_active_state`, `web_unit_state` и путь
-журнала. Статические CSS/JS входят в release archive в
-`share/angara-web/static/`, встроены в бинарник и отдаются с версионированным
-URL; npm/CDN на стенде не нужны. `angaractl install/upgrade/activate/recover`
-вызывает `install.sh --ensure-web-runtime` и создаёт пользователя и каталоги
-на пути активации; архив M12 без такой поддержки требует полного `install.sh`
-до включения web.
+Повторная установка и `angaractl upgrade`/`rollback` между релизами с
+`angara-web.service` сохраняют `/etc/angara-web/web.toml`, TLS, web-учётки и
+состояние `enabled`: выключенная панель остаётся выключенной, включённая —
+включённой. После успешного `upgrade`/`rollback` активная панель
+перезапускается (`systemctl try-restart`) и работает с бинарником нового
+`current`; ошибка перезапуска web печатает `web=restart_failed` и
+предупреждение, но не откатывает proxy. `angaractl status` показывает
+`web_service`, `web_active_state`, `web_unit_state` и путь журнала.
+
+Откат на релиз до M12, в котором нет `angara-web.service`, останавливает и
+выключает панель и удаляет unit; `/etc/angara-web` с конфигом, TLS и
+учётками сохраняется. При последующем возврате на M12 unit ставится
+выключенным: включите панель снова командой `systemctl enable --now
+angara-web.service`. Для такого отката используйте `angaractl rollback`, а не
+полный `install.sh` старого релиза: старый установщик отказывается работать,
+когда в группе `angara` есть участник `angara-web`.
+
+Статические CSS/JS входят в release archive в `share/angara-web/static/`,
+встроены в бинарник и отдаются с версионированным URL; npm/CDN на стенде не
+нужны. Файлы в `share/angara-web/static/` нужны для аудита и манифеста;
+служба отдаёт встроенные копии, поэтому правка этих файлов на стенде ничего
+не меняет. `angaractl install/upgrade/activate/recover` вызывает
+`install.sh --ensure-web-runtime` и создаёт пользователя и каталоги на пути
+активации; архив M12 без такой поддержки требует полного `install.sh` до
+включения web.
 
 IP и порт задаются в `/etc/angara-web/web.toml` (`0640
 root:angara-web`); по умолчанию `127.0.0.1:7029`. Допустим назначенный

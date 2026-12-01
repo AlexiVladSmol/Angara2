@@ -6,7 +6,7 @@ use std::convert::Infallible;
 use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -62,11 +62,14 @@ const LOGIN_HTML: &str = r#"<!doctype html>
 const CSS: &str = include_str!("static/app.css");
 const APP_JS: &str = include_str!("static/app.js");
 
-fn asset_version() -> String {
-    let mut hasher = DefaultHasher::new();
-    CSS.hash(&mut hasher);
-    APP_JS.hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
+fn asset_version() -> &'static str {
+    static VERSION: LazyLock<String> = LazyLock::new(|| {
+        let mut hasher = DefaultHasher::new();
+        CSS.hash(&mut hasher);
+        APP_JS.hash(&mut hasher);
+        format!("{:016x}", hasher.finish())
+    });
+    &VERSION
 }
 
 #[derive(Deserialize)]
@@ -2500,7 +2503,7 @@ async fn login_page(
         );
     };
     let html = LOGIN_HTML
-        .replace("{asset}", &asset_version())
+        .replace("{asset}", asset_version())
         .replace("{csrf}", &escape_html(&token))
         .replace(
             "{notice}",
