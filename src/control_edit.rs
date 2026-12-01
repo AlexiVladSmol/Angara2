@@ -564,7 +564,9 @@ pub fn access_neighbors(
     if tables.is_empty() {
         return (None, None);
     }
-    let position = if position == usize::MAX {
+    let position = if deleted {
+        position
+    } else if position == usize::MAX {
         tables.len().saturating_sub(1)
     } else {
         position.min(tables.len().saturating_sub(1))
@@ -870,6 +872,10 @@ action = "allow"
         assert_eq!(
             neighbors(AccessChange::RuleDelete { index: 0 }),
             (None, Some("access.rules[0]=b (deny)".to_owned()))
+        );
+        assert_eq!(
+            neighbors(AccessChange::RuleDelete { index: 2 }),
+            (Some("access.rules[1]=b (deny)".to_owned()), None)
         );
         assert_eq!(
             neighbors(AccessChange::RuleMove { from: 0, to: 2 }),
