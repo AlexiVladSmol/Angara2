@@ -357,7 +357,7 @@ python3 "$REPO_DIR/tests/m12/web_acceptance.py" load \
 python3 "$REPO_DIR/tests/m12/web_acceptance.py" conflict \
     --base-url "https://127.0.0.1:7029" --ca "$TMP/ca.pem" \
     --username operator --password "$NEW_PASSWORD" \
-    --control-socket /run/angara/control.sock --target alice --samples 20 \
+    --control-socket /run/angara/control.sock --samples 20 \
     --report "$TMP/conflict.json" \
     || fail "B07 web/TUI conflict and sync check failed"
 

@@ -370,6 +370,14 @@ def run_conflict(args: argparse.Namespace) -> int:
     require(args.password, "--password is required for conflict")
     client = WebClient(args.base_url, Path(args.ca), args.username, args.password)
     client.login()
+    if not args.target:
+        status, value, _ = client.get_json("/api/users?limit=100")
+        require(status == 200 and isinstance(value, dict), "cannot list proxy users")
+        users = value.get("users")
+        require(isinstance(users, list) and users, "no proxy user is available for B07")
+        target = users[0].get("username")
+        require(isinstance(target, str) and target, "proxy user has no username")
+        args.target = target
     control = ControlClient(Path(args.control_socket))
     events: queue.Queue[tuple[float, dict[str, object]]] = queue.Queue()
     stop = threading.Event()
@@ -770,7 +778,7 @@ def parse_args() -> argparse.Namespace:
     conflict = subparsers.add_parser("conflict")
     common(conflict)
     conflict.add_argument("--control-socket", default="/run/angara/control.sock")
-    conflict.add_argument("--target", default="alice")
+    conflict.add_argument("--target", default="")
     conflict.add_argument("--samples", type=int, default=20)
     conflict.add_argument("--event-timeout", type=float, default=5.0)
     conflict.add_argument("--max-p95-ms", type=float, default=3000.0)
