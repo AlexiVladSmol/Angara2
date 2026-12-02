@@ -89,6 +89,19 @@ async fn m12_web_http01_host_origin_methods_and_query() {
     .await;
     assert_eq!(wrong_origin.head.status, 403);
 
+    let null_origin = m12::post(
+        &mut client,
+        &host(address),
+        "/login",
+        &[
+            ("Origin", "null"),
+            ("Content-Type", "application/x-www-form-urlencoded"),
+        ],
+        b"csrf=x",
+    )
+    .await;
+    assert_eq!(null_origin.head.status, 403);
+
     let options = m12::get(&mut client, &host(address), "/login", &[]).await;
     assert_eq!(options.head.status, 200);
     let options_request = format!("OPTIONS /login HTTP/1.1\r\nHost: {}\r\n\r\n", host(address));
@@ -159,7 +172,7 @@ async fn m12_web_http02_limits_and_security_headers() {
     assert_eq!(page.head.header("cache-control"), Some("no-store"));
     assert_eq!(page.head.header("x-content-type-options"), Some("nosniff"));
     assert_eq!(page.head.header("x-frame-options"), Some("DENY"));
-    assert_eq!(page.head.header("referrer-policy"), Some("no-referrer"));
+    assert_eq!(page.head.header("referrer-policy"), Some("same-origin"));
     assert_eq!(
         page.head.header("content-security-policy"),
         Some(
