@@ -160,7 +160,8 @@ async fn m12_web_monitor01_pages_roles_and_connections_pages() {
     assert!(overview.text().contains("Поколение"));
     assert!(overview.text().contains("Счётчики"));
     assert!(overview.text().contains("data-screen=\"overview\""));
-    assert!(overview.text().contains("/static/app.js"));
+    assert!(overview.text().contains("/static/app.css?v="));
+    assert!(overview.text().contains("/static/app.js?v="));
 
     let routes = m12::get(&mut admin, &host, "/routes", &[("Cookie", &admin_cookie)]).await;
     assert_eq!(routes.head.status, 200);

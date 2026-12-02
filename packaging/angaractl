@@ -377,6 +377,23 @@ web_unit_present() {
     [ -e "$UNIT_DIR/$WEB_SERVICE" ]
 }
 
+# A web process keeps the resolved /opt/angara/current path from its start.
+# After an upgrade/rollback, restart it only if the operator had it active.
+# A web failure is reported but never rolls the proxy back.
+restart_web_if_active() {
+    web_unit_present || return 0
+    command -v systemctl >/dev/null 2>&1 || return 0
+    [ "$(systemctl is-active "$WEB_SERVICE" 2>/dev/null || true)" = "active" ] \
+        || return 0
+    if systemctl try-restart "$WEB_SERVICE" >/dev/null 2>&1; then
+        printf 'web=restarted\n'
+    else
+        printf 'web=restart_failed\n' >&2
+        printf 'warning: %s did not restart; proxy remains active\n' \
+            "$WEB_SERVICE" >&2
+    fi
+}
+
 # Move an enabled writer from the old multi-user.target link to the new
 # angara.service.wants link.  A disabled, masked or missing unit is left
 # untouched; the operator's enable choice is authoritative.
@@ -742,6 +759,7 @@ activate_candidate() {
         fi
         return 1
     fi
+    restart_web_if_active
     return 0
 }
 
@@ -866,6 +884,7 @@ command_recover() {
         fi
     fi
     probe_service "$current" || die "recovered service did not become ready"
+    restart_web_if_active
     printf 'active=%s\n' "$(basename "$current")"
 }
 

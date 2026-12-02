@@ -49,20 +49,28 @@ B_SOURCE=$(sed -n 's/^source_sha=//p' "$TMP/b-manifest.txt")
 B_CANDIDATE=$(sed -n 's/^candidate_id=//p' "$TMP/b-manifest.txt")
 [ "$A_SOURCE" != "$B_SOURCE" ] || fail "A and B source SHAs are identical"
 
-# Build a test A with distinguishable unit/helper metadata; the source and
-# binary stay the accepted M07 release.
+# Build a test A with distinguishable unit/helper metadata and no web unit;
+# the source and binary stay the accepted M07 release.  Removing the unit
+# reproduces a genuine pre-M12 rollback target even though the current
+# build-release helper always includes it.
 mkdir -p "$TMP/a-variant"
 A_VARIANT_TOP="$TMP/a-variant/$(basename "$A_ORIGINAL_TOP")"
 # Preserve modes: this test must differ from the accepted A only in the two
-# deliberately modified metadata files, not because umask rewrote the tree.
+# deliberately modified metadata files and the deliberately absent web unit,
+# not because umask rewrote the tree.
 cp -a "$A_ORIGINAL_TOP" "$A_VARIANT_TOP"
 printf '\n# A variant marker\n' >>"$A_VARIANT_TOP/systemd/angara.service"
 printf '# A variant marker\n' >>"$A_VARIANT_TOP/angaractl"
+rm -f "$A_VARIANT_TOP/systemd/angara-web.service"
 python3 - "$A_VARIANT_TOP/manifest.json" "$A_VARIANT_TOP" <<'PY'
 import hashlib, json, os, stat, sys
 manifest_path, root = sys.argv[1], sys.argv[2]
 with open(manifest_path, "r", encoding="utf-8") as handle:
     data = json.load(handle)
+data["files"] = [
+    entry for entry in data["files"]
+    if entry["path"] != "systemd/angara-web.service"
+]
 for entry in data["files"]:
     relative = entry["path"]
     if relative not in ("systemd/angara.service", "angaractl"):
@@ -87,9 +95,9 @@ with open(sys.argv[2], "r", encoding="utf-8") as handle:
 changed = {"systemd/angara.service", "angaractl"}
 left = {entry["path"]: entry for entry in original["files"]}
 right = {entry["path"]: entry for entry in variant["files"]}
-if set(left) != set(right):
+if set(left) - {"systemd/angara-web.service"} != set(right):
     raise SystemExit("A variant file set differs from original A")
-for path in sorted(left):
+for path in sorted(right):
     if path in changed:
         if left[path]["mode"] != right[path]["mode"]:
             raise SystemExit(f"A variant mode changed for {path}")
@@ -649,5 +657,276 @@ wait_service_active
 wait_http_code https://127.0.0.1:3129 http://127.0.0.1:18080/ 200 \
     --config "$TMP/https.conf"
 assert_eq "$(readlink /opt/angara/current)" "/opt/angara/releases/$B_CANDIDATE" "second upgrade current"
+
+# --- web packaging state across update and rollback -------------------------
+WEB_UNIT=angara-web.service
+WEB_DIR=/etc/angara-web
+WEB_TLS=$WEB_DIR/tls
+WEB_CONFIG=$WEB_DIR/web.toml
+WEB_ACCOUNTS=$WEB_DIR/accounts.toml
+WEB_PASSWORD='M12-upgrade-synthetic-71'
+CONTROL_CLIENT=$REPO_DIR/tests/m11/control_client.py
+
+web_active() {
+    systemctl is-active --quiet "$WEB_UNIT"
+}
+
+wait_web_active() {
+    local i
+    for i in $(seq 1 200); do
+        web_active && return 0
+        sleep 0.1
+    done
+    fail "$WEB_UNIT did not become active"
+}
+
+wait_web_http() {
+    local i code
+    for i in $(seq 1 200); do
+        code=$(curl --silent --show-error --cacert "$WEB_TLS/ca.pem" \
+            --connect-timeout 2 --max-time 5 -o /dev/null -w '%{http_code}' \
+            https://127.0.0.1:7029/login 2>/dev/null || true)
+        [ "$code" = "200" ] && return 0
+        sleep 0.1
+    done
+    fail "web login page did not return 200 (last $code)"
+}
+
+web_pid() {
+    systemctl show -p MainPID --value "$WEB_UNIT" 2>/dev/null || true
+}
+
+wait_web_release() {
+    local expected=$1 old_pid=$2 i pid exe
+    pid=
+    exe=
+    for i in $(seq 1 200); do
+        pid=$(web_pid)
+        if [ -n "$pid" ] && [ "$pid" != "0" ] && [ "$pid" != "$old_pid" ] \
+            && [ -d "/proc/$pid" ]; then
+            exe=$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)
+            case "$exe" in
+                *"/releases/$expected/"*) return 0 ;;
+            esac
+        fi
+        sleep 0.1
+    done
+    fail "web did not restart into $expected (pid=$pid exe=$exe)"
+}
+
+web_tree_hash() {
+    find "$WEB_DIR" -type f -print0 | sort -z |
+        xargs -0 sha256sum | sha256sum | awk '{print $1}'
+}
+
+config_tree_hash() {
+    find /etc/angara -type f -print0 | sort -z |
+        xargs -0 sha256sum | sha256sum | awk '{print $1}'
+}
+
+wait_control_snapshot() {
+    local i output
+    for i in $(seq 1 200); do
+        output=$(printf '' | python3 "$CONTROL_CLIENT" \
+            --socket /run/angara/control.sock --op snapshot 2>/dev/null || true)
+        if printf '%s' "$output" | grep -Eq '"ok": ?true'; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    fail "writer/TUI control snapshot did not become available"
+}
+
+# Copy a verified archive and give it a distinct candidate id.  A variant with
+# remove_web=1 omits the M12 unit so it can stand in for a pre-M12 release.
+make_release_variant() {
+    local source_archive=$1 name=$2 source_sha=$3 remove_web=${4:-0}
+    local dir="$TMP/$name" top
+    rm -rf "$dir"
+    mkdir -p "$dir"
+    tar -xzf "$source_archive" -C "$dir" --no-same-owner --same-permissions
+    top=$(find "$dir" -mindepth 1 -maxdepth 1 -type d -printf '%p\n')
+    [ -n "$top" ] || fail "variant $name has no top-level directory"
+    if [ "$remove_web" -eq 1 ]; then
+        rm -f "$top/systemd/$WEB_UNIT"
+    fi
+    VARIANT_CANDIDATE=$(python3 - "$top/manifest.json" "$source_sha" "$remove_web" <<'PY'
+import json
+import sys
+
+path, source_sha, remove_web = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+with open(path, "r", encoding="utf-8") as handle:
+    data = json.load(handle)
+data["source_sha"] = source_sha
+data["candidate_id"] = f'{data["package_version"]}-{source_sha[:12]}'
+if remove_web:
+    data["files"] = [
+        entry for entry in data["files"]
+        if entry["path"] != "systemd/angara-web.service"
+    ]
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump(data, handle, indent=2, sort_keys=True)
+    handle.write("\n")
+print(data["candidate_id"])
+PY
+)
+    [ -n "$VARIANT_CANDIDATE" ] || fail "variant $name has no candidate id"
+    python3 "$top/verify_manifest.py" --root "$top" --quiet
+    VARIANT_ARCHIVE="$TMP/$name.tar.gz"
+    tar -czf "$VARIANT_ARCHIVE" -C "$dir" "$(basename "$top")"
+    VARIANT_SHA=$(sha256sum "$VARIANT_ARCHIVE" | awk '{print $1}')
+}
+
+write_web_state() {
+    install -d -m 0750 -o root -g angara-web "$WEB_DIR" "$WEB_TLS"
+    rm -f "$WEB_TLS"/* "$WEB_CONFIG" "$WEB_ACCOUNTS"
+    python3 "$REPO_DIR/tests/fixtures/m12_pki.py" --dir "$WEB_TLS" \
+        --ip 127.0.0.1 --dns localhost >/dev/null
+    chown root:angara-web "$WEB_TLS"/*
+    chmod 0640 "$WEB_TLS"/*
+    cat >"$TMP/web.toml" <<EOF
+schema_version = 1
+
+[server]
+bind = "127.0.0.1:7029"
+
+[tls]
+cert_chain_file = "$WEB_TLS/chain.pem"
+private_key_file = "$WEB_TLS/key.pem"
+EOF
+    install -m 0640 -o root -g angara-web "$TMP/web.toml" "$WEB_CONFIG"
+    printf '%s\n' "$WEB_PASSWORD" |
+        "$B_TOP/bin/angara" web user add --username operator --role admin \
+        --password-stdin >/dev/null
+}
+
+start_web() {
+    systemctl enable "$WEB_UNIT" >/dev/null
+    systemctl reset-failed "$WEB_UNIT" >/dev/null 2>&1 || true
+    systemctl start "$WEB_UNIT"
+    wait_web_active
+    wait_web_http
+}
+
+log "upgrade stage: web panel state and pre-M12 rollback"
+[ -f "/etc/systemd/system/$WEB_UNIT" ] \
+    || fail "web unit is not installed before the web scenario"
+write_web_state
+start_web
+WEB_STATE_HASH=$(web_tree_hash)
+M11_STATE_HASH=$(config_tree_hash)
+assert_eq "$(systemctl is-enabled "$WEB_UNIT" 2>/dev/null || true)" "enabled" \
+    "web enabled before pre-M12 update"
+wait_control_snapshot
+wait_http_code https://127.0.0.1:3129 http://127.0.0.1:18080/ 200 \
+    --config "$TMP/https.conf"
+
+PRE_SOURCE=$(printf 'pre-web %s' "$B_CANDIDATE" | sha256sum | cut -c1-40)
+make_release_variant "$ARCHIVE_B" pre-web "$PRE_SOURCE" 1
+PRE_ARCHIVE=$VARIANT_ARCHIVE
+PRE_SHA=$VARIANT_SHA
+PRE_CANDIDATE=$VARIANT_CANDIDATE
+
+# Upgrade to the pre-M12 release: the web unit disappears, web data stays.
+"$ANGARACTL" upgrade --archive "$PRE_ARCHIVE" --sha256 "$PRE_SHA" --confirm \
+    >"$TMP/pre-web.out" 2>"$TMP/pre-web.err"
+wait_service_active
+assert_eq "$(readlink /opt/angara/current)" "/opt/angara/releases/$PRE_CANDIDATE" \
+    "pre-web update current"
+if web_active; then
+    fail "web stayed active after updating to a release without its unit"
+fi
+[ ! -e "/etc/systemd/system/$WEB_UNIT" ] \
+    || fail "pre-web update left the web unit installed"
+assert_eq "$(web_tree_hash)" "$WEB_STATE_HASH" "web state after pre-web update"
+assert_eq "$(config_tree_hash)" "$M11_STATE_HASH" "M11 config after pre-web update"
+wait_control_snapshot
+wait_http_code https://127.0.0.1:3129 http://127.0.0.1:18080/ 200 \
+    --config "$TMP/https.conf"
+
+# Return to B: the unit is installed disabled; the operator must enable it.
+"$ANGARACTL" upgrade --archive "$ARCHIVE_B" --sha256 "$SHA_B" --confirm \
+    >"$TMP/web-return.out" 2>"$TMP/web-return.err"
+wait_service_active
+assert_eq "$(readlink /opt/angara/current)" "/opt/angara/releases/$B_CANDIDATE" \
+    "web return current"
+[ -f "/etc/systemd/system/$WEB_UNIT" ] || fail "web unit was not restored"
+assert_eq "$(systemctl is-enabled "$WEB_UNIT" 2>/dev/null || true)" "disabled" \
+    "web unit after returning from pre-M12"
+if web_active; then
+    fail "web started without an explicit enable after returning from pre-M12"
+fi
+assert_eq "$(web_tree_hash)" "$WEB_STATE_HASH" "web state after returning to B"
+assert_eq "$(config_tree_hash)" "$M11_STATE_HASH" "M11 config after returning to B"
+wait_control_snapshot
+start_web
+
+# Rollback to the pre-M12 release: stop, disable and remove the unit only.
+"$ANGARACTL" rollback --confirm >"$TMP/pre-web-rollback.out" \
+    2>"$TMP/pre-web-rollback.err"
+wait_service_active
+assert_eq "$(readlink /opt/angara/current)" "/opt/angara/releases/$PRE_CANDIDATE" \
+    "pre-web rollback current"
+if web_active; then
+    fail "web stayed active after rollback to a release without its unit"
+fi
+[ ! -e "/etc/systemd/system/$WEB_UNIT" ] \
+    || fail "pre-web rollback left the web unit installed"
+assert_eq "$(web_tree_hash)" "$WEB_STATE_HASH" "web state after pre-web rollback"
+assert_eq "$(config_tree_hash)" "$M11_STATE_HASH" "M11 config after pre-web rollback"
+wait_control_snapshot
+wait_http_code https://127.0.0.1:3129 http://127.0.0.1:18080/ 200 \
+    --config "$TMP/https.conf"
+
+# Return to B once more for the M12-to-M12 update/rollback checks.
+"$ANGARACTL" upgrade --archive "$ARCHIVE_B" --sha256 "$SHA_B" --confirm \
+    >"$TMP/web-return-2.out" 2>"$TMP/web-return-2.err"
+wait_service_active
+assert_eq "$(readlink /opt/angara/current)" "/opt/angara/releases/$B_CANDIDATE" \
+    "second web return current"
+[ -f "/etc/systemd/system/$WEB_UNIT" ] || fail "web unit was not restored again"
+assert_eq "$(systemctl is-enabled "$WEB_UNIT" 2>/dev/null || true)" "disabled" \
+    "web unit after second return from pre-M12"
+assert_eq "$(web_tree_hash)" "$WEB_STATE_HASH" "web state after second return to B"
+assert_eq "$(config_tree_hash)" "$M11_STATE_HASH" "M11 config after second return to B"
+wait_control_snapshot
+start_web
+WEB_PID_B=$(web_pid)
+
+# M12 -> M12 update: the active panel must restart into the new release.
+B2_SOURCE=$(printf 'web-update %s' "$B_CANDIDATE" | sha256sum | cut -c1-40)
+make_release_variant "$ARCHIVE_B" web-update "$B2_SOURCE" 0
+B2_ARCHIVE=$VARIANT_ARCHIVE
+B2_SHA=$VARIANT_SHA
+B2_CANDIDATE=$VARIANT_CANDIDATE
+"$ANGARACTL" upgrade --archive "$B2_ARCHIVE" --sha256 "$B2_SHA" --confirm \
+    >"$TMP/web-update.out" 2>"$TMP/web-update.err"
+wait_service_active
+assert_eq "$(readlink /opt/angara/current)" "/opt/angara/releases/$B2_CANDIDATE" \
+    "web update current"
+grep -q '^web=restarted$' "$TMP/web-update.out" \
+    || fail "web update did not report a restart"
+wait_web_release "$B2_CANDIDATE" "$WEB_PID_B"
+wait_web_http
+assert_eq "$(web_tree_hash)" "$WEB_STATE_HASH" "web state after M12 update"
+assert_eq "$(config_tree_hash)" "$M11_STATE_HASH" "M11 config after M12 update"
+wait_control_snapshot
+WEB_PID_B2=$(web_pid)
+
+# M12 -> M12 rollback: the active panel must restart into the old release.
+"$ANGARACTL" rollback --confirm >"$TMP/web-rollback.out" \
+    2>"$TMP/web-rollback.err"
+wait_service_active
+assert_eq "$(readlink /opt/angara/current)" "/opt/angara/releases/$B_CANDIDATE" \
+    "web rollback current"
+grep -q '^web=restarted$' "$TMP/web-rollback.out" \
+    || fail "web rollback did not report a restart"
+wait_web_release "$B_CANDIDATE" "$WEB_PID_B2"
+wait_web_http
+assert_eq "$(web_tree_hash)" "$WEB_STATE_HASH" "web state after M12 rollback"
+assert_eq "$(config_tree_hash)" "$M11_STATE_HASH" "M11 config after M12 rollback"
+wait_control_snapshot
+wait_http_code https://127.0.0.1:3129 http://127.0.0.1:18080/ 200 \
+    --config "$TMP/https.conf"
 
 log "upgrade checks passed A=$A_CANDIDATE B=$B_CANDIDATE sha256_A=$SHA_A sha256_B=$SHA_B"

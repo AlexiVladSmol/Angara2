@@ -208,6 +208,8 @@ PY
 check_login_and_rotation() {
     local jar=$TMP/jar page=$TMP/page.html status
     login_web "$jar" "$page"
+    grep -q 'href="/static/app.css?v=' "$page" \
+        || fail "login page does not use a versioned static CSS URL"
     status=$(curl_web -b "$jar" -o "$TMP/session.json" -w '%{http_code}' \
         https://127.0.0.1:7029/api/session)
     assert_eq "$status" "200" "authenticated session"
@@ -226,6 +228,8 @@ check_login_and_rotation() {
     done
     grep -q 'Writer</dt><dd>подключён' "$TMP/overview.html" \
         || fail "web overview is not connected to the real writer subscription"
+    grep -q 'src="/static/app.js?v=' "$TMP/overview.html" \
+        || fail "overview page does not use a versioned static JS URL"
     status=$(curl_web -b "$jar" -o "$TMP/snapshot.json" -w '%{http_code}' \
         https://127.0.0.1:7029/api/snapshot)
     assert_eq "$status" "200" "web reads the real snapshot"
@@ -393,6 +397,30 @@ if [ -n "${M12_ARCHIVE:-}" ]; then
     if systemctl is-active --quiet "$UNIT"; then
         fail "repeat install started the web unit"
     fi
+
+    # Enabled state and web data survive a full repeat install.  The angaractl
+    # upgrade/rollback path is covered by tests/m08/upgrade.sh.
+    systemctl enable "$UNIT" >/dev/null
+    systemctl start "$UNIT"
+    wait_web_active
+    wait_web_http
+    CONFIG_SHA=$(sha256sum "$CONFIG" | awk '{print $1}')
+    ACCOUNTS_SHA=$(sha256sum "$ACCOUNTS" | awk '{print $1}')
+    CHAIN_SHA=$(sha256sum "$TLS_DIR/chain.pem" | awk '{print $1}')
+    KEY_SHA=$(sha256sum "$TLS_DIR/key.pem" | awk '{print $1}')
+    "$REINSTALL_TOP/install.sh" --archive "$M12_ARCHIVE" \
+        --sha256 "${M12_ARCHIVE_SHA:?}" >/dev/null
+    assert_eq "$(systemctl is-enabled "$UNIT" 2>/dev/null || true)" "enabled" \
+        "repeat install preserved enabled state"
+    web_active || fail "repeat install stopped the enabled web unit"
+    assert_eq "$(sha256sum "$CONFIG" | awk '{print $1}')" "$CONFIG_SHA" \
+        "web config preserved by repeat install"
+    assert_eq "$(sha256sum "$ACCOUNTS" | awk '{print $1}')" "$ACCOUNTS_SHA" \
+        "web accounts preserved by repeat install"
+    assert_eq "$(sha256sum "$TLS_DIR/chain.pem" | awk '{print $1}')" "$CHAIN_SHA" \
+        "web TLS chain preserved by repeat install"
+    assert_eq "$(sha256sum "$TLS_DIR/key.pem" | awk '{print $1}')" "$KEY_SHA" \
+        "web TLS key preserved by repeat install"
 fi
 
 log "M12 systemd checks passed"

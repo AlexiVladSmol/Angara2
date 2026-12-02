@@ -161,6 +161,18 @@ install -m 0755 "$BINARY" "$DIST/bin/angara"
 install -m 0644 "$SCRIPT_DIR/angara.service" "$DIST/systemd/angara.service"
 install -m 0644 "$SCRIPT_DIR/angara-control.service" "$DIST/systemd/angara-control.service"
 install -m 0644 "$SCRIPT_DIR/angara-web.service" "$DIST/systemd/angara-web.service"
+# The accepted M07 base used for the A archive predates the web module.  A
+# source tree that has src/web but no packaged assets is a packaging error,
+# not a reason to silently ship an archive without the static resources.
+if [ -d "$SOURCE_DIR/src/web" ]; then
+    [ -f "$SOURCE_DIR/src/web/static/app.css" ] \
+        || die "src/web exists but src/web/static/app.css is missing"
+    [ -f "$SOURCE_DIR/src/web/static/app.js" ] \
+        || die "src/web exists but src/web/static/app.js is missing"
+    mkdir -p "$DIST/share/angara-web/static"
+    install -m 0644 "$SOURCE_DIR/src/web/static/app.css" "$DIST/share/angara-web/static/app.css"
+    install -m 0644 "$SOURCE_DIR/src/web/static/app.js" "$DIST/share/angara-web/static/app.js"
+fi
 install -m 0755 "$SCRIPT_DIR/install.sh" "$DIST/install.sh"
 install -m 0755 "$SCRIPT_DIR/angaractl" "$DIST/angaractl"
 install -m 0755 "$SCRIPT_DIR/verify_manifest.py" "$DIST/verify_manifest.py"
