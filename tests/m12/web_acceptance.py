@@ -344,61 +344,82 @@ def drain_events(events: "queue.Queue[tuple[float, dict[str, object]]]") -> None
             return
 
 
-def sse_reader(
-    client: WebClient,
+def sse_stream_reader(
+    stream: SSEStream,
     events: "queue.Queue[tuple[float, dict[str, object]]]",
     stop: threading.Event,
 ) -> None:
-    try:
-        stream = client.open_sse()
-    except Exception as error:  # noqa: BLE001 - reported by the caller
-        events.put((time.monotonic(), {"kind": "error", "error": str(error)}))
-        return
     try:
         for event in stream.events():
             if stop.is_set():
                 break
             if events.qsize() < SSE_QUEUE_LIMIT:
                 events.put((time.monotonic(), event))
-    except (OSError, http.client.HTTPException):
+    except Exception:  # noqa: BLE001 - closed stream/race is not a result
         pass
     finally:
         stream.close()
+
+
+def require_active_user(client: WebClient, username: str) -> None:
+    status, value, _ = client.get_json("/api/users?limit=100")
+    require(status == 200 and isinstance(value, dict), "cannot list proxy users")
+    users = value.get("users")
+    require(isinstance(users, list), "proxy users response is not a list")
+    target = next(
+        (
+            user
+            for user in users
+            if isinstance(user, dict) and user.get("username") == username
+        ),
+        None,
+    )
+    require(target is not None, f"proxy user does not exist: {username}")
+    require(
+        target.get("block") == "active",
+        f"refusing to use blocked proxy user: {username}",
+    )
+
+
+def run_first_user(args: argparse.Namespace) -> int:
+    require(args.password, "--password is required for first-user")
+    client = WebClient(args.base_url, Path(args.ca), args.username, args.password)
+    client.login()
+    status, value, _ = client.get_json("/api/users?limit=100")
+    client.close()
+    require(status == 200 and isinstance(value, dict), "cannot list proxy users")
+    users = value.get("users")
+    require(isinstance(users, list), "proxy users response is not a list")
+    for user in users:
+        if isinstance(user, dict) and user.get("block") == "active":
+            username = user.get("username")
+            if isinstance(username, str) and username:
+                print(username)
+                return 0
+    raise AcceptanceError("no active proxy user is available")
 
 
 def run_conflict(args: argparse.Namespace) -> int:
     require(args.password, "--password is required for conflict")
     client = WebClient(args.base_url, Path(args.ca), args.username, args.password)
     client.login()
-    if not args.target:
-        status, value, _ = client.get_json("/api/users?limit=100")
-        require(status == 200 and isinstance(value, dict), "cannot list proxy users")
-        users = value.get("users")
-        require(isinstance(users, list) and users, "no proxy user is available for B07")
-        target = users[0].get("username")
-        require(isinstance(target, str) and target, "proxy user has no username")
-        args.target = target
+    require_active_user(client, args.target)
     control = ControlClient(Path(args.control_socket))
     events: queue.Queue[tuple[float, dict[str, object]]] = queue.Queue()
     stop = threading.Event()
-    reader = threading.Thread(target=sse_reader, args=(client, events, stop), daemon=True)
+    stream = client.open_sse()
+    reader = threading.Thread(
+        target=sse_stream_reader,
+        args=(stream, events, stop),
+        daemon=True,
+    )
     reader.start()
-    samples: list[float] = []
     request_samples: list[float] = []
     applied = 0
     current_version = ""
+    dirty = False
+    cleanup_error: Exception | None = None
     try:
-        # Ensure a clean starting point for the target account.
-        current = snapshot(control)
-        version = current.get("users_version")
-        require(isinstance(version, str) and version, "snapshot has no users_version")
-        try:
-            control.request(
-                "block.clear",
-                {"username": args.target, "expected_version": version},
-            )
-        except AcceptanceError:
-            pass
         drain_events(events)
 
         for sample in range(args.samples):
@@ -415,7 +436,7 @@ def run_conflict(args: argparse.Namespace) -> int:
                     "expected_version": version,
                 },
             )
-            confirmed = time.monotonic()
+            dirty = True
             received, event = wait_event(
                 events,
                 lambda value: value.get("kind") == "users_saved"
@@ -423,7 +444,6 @@ def run_conflict(args: argparse.Namespace) -> int:
                 and value.get("users_version") == current_version,
                 args.event_timeout,
             )
-            samples.append(max(0.0, (received - confirmed) * 1000.0))
             request_samples.append(max(0.0, (received - started) * 1000.0))
             applied += 1
             clear_version = applied_version(
@@ -431,6 +451,7 @@ def run_conflict(args: argparse.Namespace) -> int:
                 "block.clear",
                 {"username": args.target, "expected_version": current_version},
             )
+            dirty = False
             wait_event(
                 events,
                 lambda value: value.get("kind") == "users_saved"
@@ -454,6 +475,7 @@ def run_conflict(args: argparse.Namespace) -> int:
                 "expected_version": stale_version,
             },
         )
+        dirty = True
         status, value, raw = client.post_json(
             "/api/blocks",
             {
@@ -473,28 +495,36 @@ def run_conflict(args: argparse.Namespace) -> int:
             "block.clear",
             {"username": args.target, "expected_version": current_version},
         )
+        dirty = False
     finally:
+        if dirty:
+            try:
+                current = snapshot(control)
+                version = current.get("users_version")
+                require(isinstance(version, str) and version, "snapshot has no users_version")
+                control.request(
+                    "block.clear",
+                    {"username": args.target, "expected_version": version},
+                )
+            except Exception as error:  # noqa: BLE001 - reported after cleanup
+                cleanup_error = error
         stop.set()
+        stream.close()
         reader.join(timeout=5)
         client.close()
 
-    p95 = statistics.quantiles(samples, n=20)[18] if len(samples) >= 2 else samples[0]
-    request_p95 = (
-        statistics.quantiles(request_samples, n=20)[18]
-        if len(request_samples) >= 2
-        else request_samples[0]
-    )
+    if cleanup_error is not None:
+        raise AcceptanceError(
+            f"cannot restore proxy user {args.target}: {cleanup_error}"
+        )
+
+    request_p95 = percentile(request_samples, 0.95)
     report = {
-        "result": "pass" if applied == args.samples and p95 <= args.max_p95_ms else "fail",
+        "result": "pass" if applied == args.samples and request_p95 <= args.max_p95_ms else "fail",
         "kind": "B07",
         "samples": args.samples,
         "applied": applied,
         "target": args.target,
-        "applied_to_event_ms": {
-            "p50": round(statistics.median(samples), 3),
-            "p95": round(p95, 3),
-            "max": round(max(samples), 3),
-        },
         "request_to_event_ms": {
             "p50": round(statistics.median(request_samples), 3),
             "p95": round(request_p95, 3),
@@ -569,6 +599,23 @@ def run_load(args: argparse.Namespace) -> int:
     sse_ready = 0
     errors: list[str] = []
     api_lock = threading.Lock()
+    resource_lock = threading.Lock()
+    peak = baseline
+
+    def sample_resources() -> None:
+        nonlocal peak
+        while not stop.is_set():
+            sample = read_process(pid)
+            if sample is not None:
+                with resource_lock:
+                    peak = {
+                        "rss_kib": max(peak["rss_kib"], sample["rss_kib"]),
+                        "fds": max(peak["fds"], sample["fds"]),
+                    }
+            time.sleep(0.1)
+
+    sampler = threading.Thread(target=sample_resources, daemon=True)
+    sampler.start()
 
     sse_clients: list[WebClient] = []
     for index in range(args.sessions):
@@ -643,6 +690,7 @@ def run_load(args: argparse.Namespace) -> int:
         sse_ready == args.sessions,
         f"only {sse_ready}/{args.sessions} SSE sessions opened: {errors[:3]}",
     )
+    after_login = read_process(pid) or baseline
 
     deadline = time.monotonic() + args.duration
     workers = [
@@ -652,18 +700,12 @@ def run_load(args: argparse.Namespace) -> int:
     for thread in workers:
         thread.start()
 
-    peak = baseline
     while time.monotonic() < deadline:
-        sample = read_process(pid)
-        if sample is not None:
-            peak = {
-                "rss_kib": max(peak["rss_kib"], sample["rss_kib"]),
-                "fds": max(peak["fds"], sample["fds"]),
-            }
         time.sleep(0.25)
     for thread in workers:
         thread.join(timeout=args.duration + 5)
     stop.set()
+    sampler.join(timeout=5)
     for stream in sse_streams:
         stream.close()
     for thread in sse_threads:
@@ -700,6 +742,7 @@ def run_load(args: argparse.Namespace) -> int:
         "max_api_p95_ms": args.max_api_p95_ms,
         "resources": {
             "baseline": baseline,
+            "after_login": after_login,
             "peak": peak,
             "after": after,
             "max_rss_kib": args.max_rss_kib,
@@ -715,7 +758,10 @@ def run_load(args: argparse.Namespace) -> int:
 def run_compare(args: argparse.Namespace) -> int:
     baseline_reports = [json.loads(Path(path).read_text(encoding="utf-8")) for path in args.baseline_report]
     loaded_reports = [json.loads(Path(path).read_text(encoding="utf-8")) for path in args.loaded_report]
-    require(baseline_reports and loaded_reports, "compare needs baseline and loaded reports")
+    require(
+        len(baseline_reports) >= 3 and len(loaded_reports) >= 3,
+        "compare needs at least three baseline and three loaded reports",
+    )
 
     def metric(report: dict[str, object], name: str) -> float:
         if name == "throughput":
@@ -775,10 +821,13 @@ def parse_args() -> argparse.Namespace:
         sub.add_argument("--password", default="")
         sub.add_argument("--report", default="")
 
+    first_user = subparsers.add_parser("first-user")
+    common(first_user)
+
     conflict = subparsers.add_parser("conflict")
     common(conflict)
     conflict.add_argument("--control-socket", default="/run/angara/control.sock")
-    conflict.add_argument("--target", default="")
+    conflict.add_argument("--target", required=True)
     conflict.add_argument("--samples", type=int, default=20)
     conflict.add_argument("--event-timeout", type=float, default=5.0)
     conflict.add_argument("--max-p95-ms", type=float, default=3000.0)
@@ -807,6 +856,8 @@ def main() -> int:
     try:
         if args.command == "conflict":
             return run_conflict(args)
+        if args.command == "first-user":
+            return run_first_user(args)
         if args.command == "compare":
             return run_compare(args)
         return run_load(args)

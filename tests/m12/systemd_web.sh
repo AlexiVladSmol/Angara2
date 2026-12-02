@@ -341,12 +341,6 @@ for load_user in load-a load-b; do
             --password-stdin >/dev/null
     fi
 done
-# B11 measures the resident set of a freshly started service; the preceding
-# password/reload checks leave allocator pages that are not part of the
-# steady-state web budget.
-systemctl restart "$UNIT"
-wait_web_active
-wait_web_http
 python3 "$REPO_DIR/tests/m12/web_acceptance.py" load \
     --base-url "https://127.0.0.1:7029" --ca "$TMP/ca.pem" \
     --account "operator:$NEW_PASSWORD" \
@@ -354,12 +348,21 @@ python3 "$REPO_DIR/tests/m12/web_acceptance.py" load \
     --sessions 6 --api-clients 2 --duration "${M12_LOAD_SECONDS:-5}" \
     --report "$TMP/web-load.json" \
     || fail "B11 installed web load smoke failed"
+CONFLICT_TARGET=$(python3 "$REPO_DIR/tests/m12/web_acceptance.py" first-user \
+    --base-url "https://127.0.0.1:7029" --ca "$TMP/ca.pem" \
+    --username operator --password "$NEW_PASSWORD") \
+    || fail "B07 no active proxy user is available"
+[ -n "$CONFLICT_TARGET" ] || fail "B07 selected an empty proxy user"
 python3 "$REPO_DIR/tests/m12/web_acceptance.py" conflict \
     --base-url "https://127.0.0.1:7029" --ca "$TMP/ca.pem" \
     --username operator --password "$NEW_PASSWORD" \
-    --control-socket /run/angara/control.sock --samples 20 \
-    --report "$TMP/conflict.json" \
+    --control-socket /run/angara/control.sock --target "$CONFLICT_TARGET" \
+    --samples 20 --report "$TMP/conflict.json" \
     || fail "B07 web/TUI conflict and sync check failed"
+if [ -n "${M12_REPORT_DIR:-}" ]; then
+    mkdir -p "$M12_REPORT_DIR"
+    cp "$TMP/web-load.json" "$TMP/conflict.json" "$M12_REPORT_DIR/"
+fi
 
 # No synthetic secret or PHC in the journal.
 if journalctl -u "$UNIT" --since "$START_TIME" -o cat --no-pager 2>/dev/null \
