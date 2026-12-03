@@ -131,7 +131,6 @@ pub enum WriteFault {
     None,
     Drop,
     Partial,
-    Delay(std::time::Duration),
 }
 
 pub struct TestWriter {
@@ -313,10 +312,6 @@ async fn apply_write_fault(
         WriteFault::Drop => true,
         WriteFault::Partial => {
             let _ = reader.get_mut().write_all(b"{\"v\":1,\"id\":1").await;
-            true
-        }
-        WriteFault::Delay(delay) => {
-            tokio::time::sleep(delay).await;
             true
         }
     }

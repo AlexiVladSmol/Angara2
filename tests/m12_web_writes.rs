@@ -296,7 +296,9 @@ async fn m12_web_writes04_missing_writer_is_unavailable() {
         m12::account_password(),
     )
     .await;
+    let socket = writer.path.clone();
     drop(writer);
+    let _ = std::fs::remove_file(socket);
 
     let response = m12::post_json(
         &mut client,
