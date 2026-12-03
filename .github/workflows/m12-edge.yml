@@ -1,0 +1,98 @@
+name: M12 edge acceptance
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  unit:
+    name: Empty store, writer loss, slow SSE
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Empty web store
+        run: cargo test --locked --test m12_web_auth m12_web_auth01_empty_store_and_proxy_user_are_rejected -- --exact --nocapture
+
+      - name: Writer restart resync
+        run: cargo test --locked --test m12_web_sse m12_web_sse04_writer_restart_marks_sessions_stale_and_reconnects -- --exact --nocapture
+
+      - name: Slow SSE closure
+        run: |
+          cargo test --locked --test m12_web_sse m12_web_sse05_slow_session_is_closed -- --exact --nocapture
+          cargo test --locked --test m12_web_sse m12_web_sse07_heartbeat_queue_closes_slow_session -- --exact --nocapture
+          cargo test --locked --test m12_web_sse m12_web_sse08_catch_up_overflow_resyncs -- --exact --nocapture
+
+      - name: Control client timeout mapping
+        run: cargo test --locked --lib web::control::tests -- --nocapture
+
+  installed:
+    name: Installed empty store, stopped writer, non-loopback
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Build release B
+        run: |
+          set -euo pipefail
+          HEAD_SHA=$(git rev-parse HEAD)
+          packaging/build-release.sh \
+            --source-sha "$HEAD_SHA" \
+            --packager-sha "$HEAD_SHA" \
+            --output-dir target/release-artifacts/b
+
+      - name: Install release B
+        run: |
+          set -euo pipefail
+          ARCHIVE=$(ls target/release-artifacts/b/*.tar.gz)
+          SHA=$(awk '{print $1}' target/release-artifacts/b/SHA256SUMS)
+          printf '%s  %s\n' "$SHA" "$ARCHIVE" | sha256sum -c - >/dev/null
+          mkdir -p extracted
+          tar -xzf "$ARCHIVE" -C extracted --no-same-owner --same-permissions
+          TOP=$(find extracted -mindepth 1 -maxdepth 1 -type d -name 'angara-*' -print -quit)
+          sudo chmod 0755 /usr/local/bin /usr/local/sbin
+          sudo "$TOP/install.sh" --archive "$PWD/$ARCHIVE" --sha256 "$SHA" \
+            --expected-source-sha "$(git rev-parse HEAD)"
+          echo "M08_BIN=/usr/local/bin/angara" >>"$GITHUB_ENV"
+
+      - name: Run installed edge checks
+        run: |
+          set -euo pipefail
+          sudo --preserve-env=M08_BIN \
+            env M12_REPORT_DIR="$PWD/m12-reports/edge" \
+            bash tests/m12/edge_installed.sh
+
+      - name: Collect journals on failure
+        if: failure()
+        run: |
+          mkdir -p m12-reports/edge
+          sudo journalctl -u angara.service -u angara-control.service \
+            -u angara-web.service -n 300 --no-pager \
+            >m12-reports/edge/journal.txt 2>&1 || true
+
+      - name: Make reports readable
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" m12-reports 2>/dev/null || true
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: m12-edge-reports
+          path: m12-reports/
+          if-no-files-found: ignore

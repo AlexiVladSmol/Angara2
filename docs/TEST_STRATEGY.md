@@ -306,6 +306,10 @@ API p95 и сравнивает throughput/p95 proxy с baseline по трём �
 `tests/m08/load.py` (медиана, пороги 95%/110%). Baseline снимается при
 остановленной web-службе, loaded — при одновременном запуске
 `tests/m12_web_load.sh` и `tests/m08/load.py`.
+Отдельный on-demand workflow `M12 edge acceptance`
+(`.github/workflows/m12-edge.yml`) проверяет пустое web-хранилище, остановку
+writer-а, медленную SSE-сессию и non-loopback bind на одноразовом runner-е;
+он не входит в обычный PR CI и запускается вручную.
 Ручная часть B05/B06/B07:
 изменение из web видно в TUI и наоборот, 407/200 на реальном клиенте,
 восстановление после конфликта. Ручная часть: Firefox и Chromium через SSH-туннель, доверенный TLS,

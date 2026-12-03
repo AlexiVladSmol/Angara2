@@ -180,6 +180,18 @@ raise SystemExit(1)
 PY
 }
 
+csrf_from_page() {
+    python3 - "$1" <<'PY'
+import re
+import sys
+body = open(sys.argv[1], "rb").read()
+match = re.search(rb'name="csrf" value="([^"]+)"', body)
+if not match:
+    raise SystemExit(1)
+print(match.group(1).decode())
+PY
+}
+
 login_web() {
     local jar=$1 page=$2
     curl_web -c "$jar" -o "$page" https://127.0.0.1:7029/login
@@ -287,6 +299,30 @@ systemctl is-active --quiet angara-control.service || fail "writer did not start
 generate_tls 127.0.0.1
 write_web_config "127.0.0.1:7029"
 rm -f "$ACCOUNTS"
+
+# An empty store must fail closed: the page says the login is not configured
+# and credentials are rejected.  Then the CLI creates the first admin.
+systemctl reset-failed "$UNIT" >/dev/null 2>&1 || true
+systemctl start "$UNIT"
+wait_web_active
+wait_web_http
+curl_web -c "$TMP/empty.jar" -o "$TMP/empty.html" \
+    https://127.0.0.1:7029/login
+grep -q 'Вход не настроен' "$TMP/empty.html" \
+    || fail "empty web store does not report an unconfigured login"
+EMPTY_CSRF=$(csrf_from_page "$TMP/empty.html")
+EMPTY_CODE=$(curl_web -b "$TMP/empty.jar" -c "$TMP/empty.jar" \
+    -o /dev/null -w '%{http_code}' \
+    -H 'Origin: https://127.0.0.1:7029' \
+    -H 'Content-Type: application/x-www-form-urlencoded' \
+    --data-urlencode "csrf=$EMPTY_CSRF" \
+    --data-urlencode 'username=operator' \
+    --data-urlencode "password=$PASSWORD" \
+    https://127.0.0.1:7029/login)
+assert_eq "$EMPTY_CODE" "401" "empty web store login"
+systemctl stop "$UNIT"
+wait_web_gone
+
 printf '%s\n' "$PASSWORD" | "$BIN" web user add --username operator --role admin \
     --password-stdin >/dev/null
 assert_eq "$(stat -c '%a' "$ACCOUNTS")" "640" "web accounts mode"
@@ -327,6 +363,41 @@ printf '%s\n' "$local_listeners" | grep -q '127.0.0.1:7029' \
     || fail "web bound a wildcard address"
 
 check_login_and_rotation
+
+# A stopped writer is a safe unavailable state, and the proxy stays up.
+login_web "$TMP/writer.jar" "$TMP/writer.html"
+systemctl stop angara-control.service
+for _ in $(seq 1 100); do
+    systemctl is-active --quiet angara-control.service || break
+    sleep 0.1
+done
+! systemctl is-active --quiet angara-control.service \
+    || fail "writer did not stop for the edge test"
+WRITER_CODE=$(curl_web -b "$TMP/writer.jar" -o "$TMP/writer.json" \
+    -w '%{http_code}' https://127.0.0.1:7029/api/users)
+assert_eq "$WRITER_CODE" "503" "users API with stopped writer"
+grep -q '"code":"unavailable"' "$TMP/writer.json" \
+    || fail "stopped writer did not return unavailable"
+curl_web -b "$TMP/writer.jar" -o "$TMP/writer.html" \
+    https://127.0.0.1:7029/overview
+grep -Eq 'Данные устарели|Writer недоступен' "$TMP/writer.html" \
+    || fail "overview does not mark a stopped writer as stale"
+systemctl is-active --quiet angara.service \
+    || fail "proxy stopped together with the writer"
+systemctl start angara-control.service
+for _ in $(seq 1 100); do
+    systemctl is-active --quiet angara-control.service && break
+    sleep 0.1
+done
+systemctl is-active --quiet angara-control.service \
+    || fail "writer did not restart"
+for _ in $(seq 1 100); do
+    CODE=$(curl_web -b "$TMP/writer.jar" -o /dev/null -w '%{http_code}' \
+        https://127.0.0.1:7029/api/users 2>/dev/null || true)
+    [ "$CODE" = "200" ] && break
+    sleep 0.1
+done
+assert_eq "$CODE" "200" "users API after writer restart"
 
 # B07: a TUI/writer change followed by a stale panel write is a conflict,
 # and the applied-to-SSE delivery is bounded.  B11: a short installed-system
