@@ -2296,7 +2296,7 @@ async fn config_validate(state: &WebState, request: Request<Incoming>) -> Respon
     let started = Instant::now();
     match state
         .control
-        .request_write("config.validate", Value::Null)
+        .request_validate("config.validate", Value::Null)
         .await
     {
         Ok(value) => {

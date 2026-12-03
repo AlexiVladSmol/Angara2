@@ -168,3 +168,165 @@ async fn m12_web_writes01_conflict_unknown_and_operation_id_reuse() {
 
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m12_web_writes02_lost_reply_is_unknown_result() {
+    let dir = common::TempDir::new("m12-writes-lost-reply");
+    let (server, address, pki, writer) = setup(&dir).await;
+    let host = host(address);
+    let origin = origin(address);
+    let mut client = m12::tls_client(address, &pki.ca).await;
+    let login = m12::login(
+        &mut client,
+        &host,
+        &origin,
+        "operator",
+        m12::account_password(),
+    )
+    .await;
+    let password = "Synthetic-Lost-Reply-Password-1";
+    let user_body = json!({
+        "username": "carol",
+        "password": password,
+        "password_confirm": password,
+        "operation_id": "web-0123456789abcdef0123456789abcdef",
+        "expected_version": "sha256:bbbb"
+    });
+
+    for (label, fault) in [
+        ("closed", m12::WriteFault::Drop),
+        ("partial", m12::WriteFault::Partial),
+    ] {
+        writer.set_write_fault(fault);
+        let before = writer.writes().len();
+        let response = m12::post_json(
+            &mut client,
+            &host,
+            &origin,
+            &login.session_cookie,
+            &login.csrf,
+            "/api/users",
+            &user_body,
+        )
+        .await;
+        assert_eq!(response.head.status, 409, "{label}: user.add status");
+        let value: Value = serde_json::from_slice(&response.body).expect("unknown JSON");
+        assert_eq!(value["code"], "unknown_result", "{label}: user.add code");
+        assert_eq!(writer.writes().len(), before + 1, "{label}: one write");
+        assert!(
+            !response.text().contains(password),
+            "{label}: password leak"
+        );
+        writer.set_write_fault(m12::WriteFault::None);
+    }
+
+    // block.set has no operation_id; the same post-send rule applies.
+    writer.set_write_fault(m12::WriteFault::Partial);
+    let before = writer.writes().len();
+    let response = m12::post_json(
+        &mut client,
+        &host,
+        &origin,
+        &login.session_cookie,
+        &login.csrf,
+        "/api/blocks",
+        &json!({
+            "username": "alice",
+            "permanent": true,
+            "expected_version": "sha256:bbbb"
+        }),
+    )
+    .await;
+    assert_eq!(response.head.status, 409);
+    let value: Value = serde_json::from_slice(&response.body).expect("unknown JSON");
+    assert_eq!(value["code"], "unknown_result");
+    assert_eq!(writer.writes().len(), before + 1);
+    writer.set_write_fault(m12::WriteFault::None);
+
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m12_web_writes03_config_validate_is_not_unknown_result() {
+    let dir = common::TempDir::new("m12-writes-validate");
+    let (server, address, pki, writer) = setup(&dir).await;
+    let host = host(address);
+    let origin = origin(address);
+    let mut client = m12::tls_client(address, &pki.ca).await;
+    let login = m12::login(
+        &mut client,
+        &host,
+        &origin,
+        "operator",
+        m12::account_password(),
+    )
+    .await;
+
+    writer.set_write_fault(m12::WriteFault::Drop);
+    let response = m12::post_json(
+        &mut client,
+        &host,
+        &origin,
+        &login.session_cookie,
+        &login.csrf,
+        "/api/config/validate",
+        &json!({}),
+    )
+    .await;
+    assert_eq!(response.head.status, 503);
+    let value: Value = serde_json::from_slice(&response.body).expect("error JSON");
+    assert_eq!(value["code"], "unavailable");
+    writer.set_write_fault(m12::WriteFault::None);
+
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m12_web_writes04_missing_writer_is_unavailable() {
+    let dir = common::TempDir::new("m12-writes-missing-writer");
+    let (server, address, pki, writer) = setup(&dir).await;
+    let host = host(address);
+    let origin = origin(address);
+    let mut client = m12::tls_client(address, &pki.ca).await;
+    let login = m12::login(
+        &mut client,
+        &host,
+        &origin,
+        "operator",
+        m12::account_password(),
+    )
+    .await;
+    drop(writer);
+
+    let response = m12::post_json(
+        &mut client,
+        &host,
+        &origin,
+        &login.session_cookie,
+        &login.csrf,
+        "/api/blocks",
+        &json!({
+            "username": "alice",
+            "permanent": true,
+            "expected_version": "sha256:bbbb"
+        }),
+    )
+    .await;
+    assert_eq!(response.head.status, 503);
+    let value: Value = serde_json::from_slice(&response.body).expect("error JSON");
+    assert_eq!(value["code"], "unavailable");
+
+    server.shutdown().await;
+}
+
+#[test]
+fn m12_web_writes05_ui_unknown_fallback_and_operation_id_rotation() {
+    let js = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/web/static/app.js"
+    ))
+    .expect("read app.js");
+    assert!(js.contains("unknownOutcome"));
+    assert!(js.contains("(!data.state && !data.code)"));
+    assert!(js.contains("input.addEventListener(\"input\""));
+}
