@@ -642,7 +642,7 @@ fn query_allowed(request: &Request<Incoming>, path: &str) -> bool {
         let mut parts = pair.splitn(2, '=');
         let key = parts.next().unwrap_or_default();
         let value = parts.next().unwrap_or_default();
-        if !allowed.contains(&key) || seen.contains(&key) || value.is_empty() {
+        if !allowed.contains(&key) || seen.contains(&key) || (value.is_empty() && key != "query") {
             return false;
         }
         match key {
@@ -1306,7 +1306,7 @@ async fn users_page(state: &WebState, request: &Request<Incoming>) -> Response<W
     body.push_str("<h2>Создать пользователя</h2>");
     match new_operation_id() {
         Some(operation_id) if !version.is_empty() => {
-            body.push_str("<form data-api=\"/api/users\">");
+            body.push_str("<form method=\"post\" data-api=\"/api/users\">");
             body.push_str(&hidden_write_fields(&info, &version, &operation_id));
             body.push_str("<label>Логин <input name=\"username\" autocomplete=\"username\" required></label><label>Пароль <input type=\"password\" name=\"password\" autocomplete=\"new-password\" required></label><label>Повтор пароля <input type=\"password\" name=\"password_confirm\" autocomplete=\"new-password\" required></label><button type=\"submit\">Создать</button></form>");
         }
@@ -1316,7 +1316,7 @@ async fn users_page(state: &WebState, request: &Request<Incoming>) -> Response<W
     body.push_str("<h2>Сменить пароль</h2>");
     match new_operation_id() {
         Some(operation_id) if !version.is_empty() => {
-            body.push_str("<form data-api=\"/api/users/{username}/password\" data-kind=\"password\">");
+            body.push_str("<form method=\"post\" data-api=\"/api/users/{username}/password\" data-kind=\"password\">");
             body.push_str(&hidden_write_fields(&info, &version, &operation_id));
             body.push_str("<label>Логин <input name=\"username\" autocomplete=\"username\" required></label><label>Новый пароль <input type=\"password\" name=\"password\" autocomplete=\"new-password\" required></label><label>Повтор пароля <input type=\"password\" name=\"password_confirm\" autocomplete=\"new-password\" required></label><button type=\"submit\">Сменить пароль</button></form>");
         }
@@ -1406,7 +1406,7 @@ async fn blocks_page(state: &WebState, request: &Request<Incoming>) -> Response<
             body.push_str("</td><td>");
             if !version.is_empty() {
                 body.push_str(&format!(
-                    "<form data-api=\"/api/blocks/{}/clear\" data-kind=\"clear\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"expected_version\" value=\"{}\"><button type=\"submit\">Снять</button></form>",
+                    "<form method=\"post\" data-api=\"/api/blocks/{}/clear\" data-kind=\"clear\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"expected_version\" value=\"{}\"><button type=\"submit\">Снять</button></form>",
                     url_encode(&username),
                     escape_html(&info.csrf),
                     escape_html(&version)
@@ -1428,7 +1428,7 @@ async fn blocks_page(state: &WebState, request: &Request<Incoming>) -> Response<
     if version.is_empty() {
         body.push_str("<p class=\"state stale\">Блокировка недоступна: нет users_version.</p>");
     } else {
-        body.push_str("<form data-api=\"/api/blocks\" data-kind=\"block\">");
+        body.push_str("<form method=\"post\" data-api=\"/api/blocks\" data-kind=\"block\">");
         body.push_str(&format!(
             "<input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"expected_version\" value=\"{}\">",
             escape_html(&info.csrf),

@@ -17,6 +17,13 @@ fn origin(address: SocketAddr) -> String {
     format!("https://127.0.0.1:{}", address.port())
 }
 
+fn asset_path(html: &str, prefix: &str) -> String {
+    let start = html.find(prefix).expect("asset URL in HTML") + prefix.len();
+    let rest = &html[start..];
+    let end = rest.find('"').expect("asset URL end");
+    prefix.to_owned() + &rest[..end]
+}
+
 async fn setup(
     dir: &common::TempDir,
 ) -> (
@@ -130,6 +137,27 @@ async fn m12_web_users01_pages_admin_roles_and_pages() {
     assert!(users.text().contains("name=\"operation_id\""));
     assert!(users.text().contains("name=\"expected_version\""));
     assert!(users.text().contains("/blocks?query=alice"));
+    assert!(users.text().matches("method=\"post\"").count() >= 2);
+    let users_html = users.text();
+    let js_path = asset_path(&users_html, "/static/app.js?v=");
+    let js = m12::get(
+        &mut admin,
+        &host,
+        &js_path,
+        &[("Cookie", &format!("__Host-angara_session={admin_cookie}"))],
+    )
+    .await;
+    assert_eq!(js.head.status, 200, "page JS URL {js_path}");
+    for path in ["/users?query=&limit=50", "/users?offset=50&limit=50&query="] {
+        let response = m12::get(
+            &mut admin,
+            &host,
+            path,
+            &[("Cookie", &format!("__Host-angara_session={admin_cookie}"))],
+        )
+        .await;
+        assert_eq!(response.head.status, 200, "users page {path}");
+    }
 
     let page = m12::get(
         &mut admin,
@@ -154,6 +182,19 @@ async fn m12_web_users01_pages_admin_roles_and_pages() {
     assert!(blocks.text().contains("Блокировки"));
     assert!(blocks.text().contains("data-kind=\"block\""));
     assert!(blocks.text().contains("/api/blocks/alice/clear"));
+    for path in [
+        "/blocks?query=&limit=50",
+        "/blocks?offset=50&limit=50&query=",
+    ] {
+        let response = m12::get(
+            &mut admin,
+            &host,
+            path,
+            &[("Cookie", &format!("__Host-angara_session={admin_cookie}"))],
+        )
+        .await;
+        assert_eq!(response.head.status, 200, "blocks page {path}");
+    }
 
     let blocks_json = m12::get(
         &mut admin,
