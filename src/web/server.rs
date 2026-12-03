@@ -634,6 +634,7 @@ fn query_allowed(request: &Request<Incoming>, path: &str) -> bool {
         "/api/connections" | "/connections" => &["offset", "limit"],
         "/api/users" | "/users" | "/api/blocks" | "/blocks" => &["query", "offset", "limit"],
         "/api/access" | "/access" => &["section", "offset", "limit"],
+        "/static/app.css" | "/static/app.js" => &["v"],
         _ => return false,
     };
     let mut seen = Vec::new();

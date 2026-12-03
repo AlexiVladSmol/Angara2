@@ -193,5 +193,35 @@ async fn m12_web_http02_limits_and_security_headers() {
         Some("text/css; charset=utf-8")
     );
 
+    let version = "0123456789abcdef";
+    let css = m12::get(
+        &mut client,
+        &host,
+        &format!("/static/app.css?v={version}"),
+        &[],
+    )
+    .await;
+    assert_eq!(css.head.status, 200);
+    assert_eq!(
+        css.head.header("content-type"),
+        Some("text/css; charset=utf-8")
+    );
+    let js = m12::get(
+        &mut client,
+        &host,
+        &format!("/static/app.js?v={version}"),
+        &[],
+    )
+    .await;
+    assert_eq!(js.head.status, 200);
+    assert_eq!(
+        js.head.header("content-type"),
+        Some("text/javascript; charset=utf-8")
+    );
+    let unknown = m12::get(&mut client, &host, "/static/app.js?other=1", &[]).await;
+    assert_eq!(unknown.head.status, 400);
+    let empty = m12::get(&mut client, &host, "/static/app.css?v=", &[]).await;
+    assert_eq!(empty.head.status, 400);
+
     server.shutdown().await;
 }
