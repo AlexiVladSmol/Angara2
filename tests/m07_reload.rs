@@ -1434,7 +1434,16 @@ async fn m07_log05_http_force_shutdown_logs_terminal_cancellation() {
         5000,
         false,
     )
-    .replace("shutdown_timeout_ms = 1500", "shutdown_timeout_ms = 100");
+    .replace("shutdown_timeout_ms = 1500", "shutdown_timeout_ms = 100")
+    // This test is about force-shutdown cancellation, not about scheduler
+    // latency.  Keep the strict 100 ms shutdown budget, but give the request
+    // enough time to read headers and verify the Argon2 password while the
+    // rest of the parallel m07 suite is competing for CPU.
+    .replace(
+        "header_read_timeout_ms = 2000",
+        "header_read_timeout_ms = 10000",
+    )
+    .replace("verify_timeout_ms = 2000", "verify_timeout_ms = 10000");
     let (server, address) = start_text(dir.path(), text).await;
     let telemetry = server.telemetry();
     let (logger, receiver) =
@@ -1450,13 +1459,16 @@ async fn m07_log05_http_force_shutdown_logs_terminal_cancellation() {
         ))
         .await
         .expect("send");
-    for _ in 0..100 {
+    for _ in 0..1000 {
         if origin.accepts.load(Ordering::Acquire) > 0 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(origin.accepts.load(Ordering::Acquire) > 0);
+    assert!(
+        origin.accepts.load(Ordering::Acquire) > 0,
+        "origin did not accept the request within 10 seconds"
+    );
     server.shutdown().await;
     drop(client);
     let record = receive_event(&receiver, "request_finished");
