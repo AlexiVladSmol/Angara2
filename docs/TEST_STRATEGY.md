@@ -284,7 +284,10 @@ API, observer 403, `user.add`, `user.password`, `operation_id`),
 `tests/m12_web_blocks.rs` (`block.set` duration/absolute/permanent,
 `block.clear`, реальные HTTP и CONNECT 407/200 через прокси) и
 `tests/m12_web_writes.rs` (conflict, unknown result, повтор с тем же
-`operation_id`, отсутствие пароля в ответах). Автоматическая часть 12.5:
+`operation_id`, отсутствие пароля в ответах; обрыв и неполная строка после
+отправки записи дают `unknown_result`, а недоступный сокет — `unavailable`;
+`config.validate` не превращается в `unknown_result`; короткий таймаут
+проверяется unit-тестом `control.rs`). Автоматическая часть 12.5:
 `tests/m12_web_access.rs` (admin-only `source`/`rules`/`ip_rules`, preview/apply,
 глобальные индексы move/delete, observer 403, outcomes `unknown`/`conflict`/
 `restart_required`, реальные HTTP и CONNECT first-match через прокси/writer) и `tests/m12_web_config.rs` (observer-проекция
