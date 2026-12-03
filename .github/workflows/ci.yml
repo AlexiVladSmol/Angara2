@@ -710,8 +710,34 @@ jobs:
           SHA=$(awk '{print $1}' artifacts/b/SHA256SUMS)
           printf '%s  %s\n' "$SHA" "$ARCHIVE" | sha256sum -c - >/dev/null
           export M12_ARCHIVE="$PWD/$ARCHIVE" M12_ARCHIVE_SHA="$SHA"
-          sudo --preserve-env=M08_BIN,M12_ARCHIVE,M12_ARCHIVE_SHA \
+          export M12_REPORT_DIR="$PWD/m12-reports/systemd"
+          sudo --preserve-env=M08_BIN,M12_ARCHIVE,M12_ARCHIVE_SHA,M12_REPORT_DIR \
             bash tests/m12/systemd_web.sh
+      - name: M12 full web load
+        run: |
+          set -euo pipefail
+          sudo systemctl reset-failed angara-web.service 2>/dev/null || true
+          sudo systemctl start angara-web.service
+          for _ in $(seq 1 100); do
+            sudo systemctl is-active --quiet angara-web.service && break
+            sleep 0.1
+          done
+          sudo systemctl is-active --quiet angara-web.service
+          sudo env \
+            M12_WEB_ACCOUNTS="operator:M12-synthetic-password-72 load-a:M12-synthetic-password-72 load-b:M12-synthetic-password-72" \
+            M12_LOAD_SECONDS=30 M12_LOAD_SESSIONS=16 M12_LOAD_API_CLIENTS=4 \
+            M12_REPORT_DIR="$PWD/m12-reports/full" \
+            bash tests/m12_web_load.sh
+      - name: Make M12 reports readable
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" m12-reports 2>/dev/null || true
+      - name: Upload M12 reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: m12-reports
+          path: m12-reports/
+          if-no-files-found: ignore
       - name: Parent credentials recipe is readable by service user
         run: |
           set -euo pipefail

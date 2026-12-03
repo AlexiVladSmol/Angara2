@@ -297,6 +297,15 @@ restart_required). Упаковка 12.6 проверяется `tests/m12/insta
 и `rollback` перезапускают активную панель в новый release, а откат на архив
 без `angara-web.service` останавливает/выключает unit и сохраняет
 `/etc/angara-web` и данные M11; возврат на M12 ставит unit выключенным.
+Приёмка 12.7: `tests/m12/systemd_web.sh` запускает `web_acceptance.py
+load` (короткий B11 smoke) и `conflict` (B07: TUI/API applied, stale web
+conflict, 20 samples доставки `users_saved`); `tests/m12_web_load.sh`
+выполняет полный профиль 16 SSE + 4 API-клиента на 3 учётках, снимает
+RSS/FD с момента до первого входа (Argon2-пик входит в измерения), проверяет
+API p95 и сравнивает throughput/p95 proxy с baseline по трём отчётам
+`tests/m08/load.py` (медиана, пороги 95%/110%). Baseline снимается при
+остановленной web-службе, loaded — при одновременном запуске
+`tests/m12_web_load.sh` и `tests/m08/load.py`.
 Ручная часть B05/B06/B07:
 изменение из web видно в TUI и наоборот, 407/200 на реальном клиенте,
 восстановление после конфликта. Ручная часть: Firefox и Chromium через SSH-туннель, доверенный TLS,

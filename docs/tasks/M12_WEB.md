@@ -707,11 +707,11 @@ API v1 не имеет операции закрытия. Экран «Соед�
 | B04 | `tests/m12_web_http.rs`: Host/Origin/CSRF/CSP/limits/log scan | Синтетические секреты | DeepSeek/CI | Отказ до writer; CSP/экранирование; секретов нет в URL/логах/артефактах |
 | B05 | `tests/m12_web_users.rs`: add/duplicate/password, TUI sync | Браузер + TUI | DeepSeek/CI; стенд — владелец | TUI видит изменение; старый 407, новый 200; ACL сохраняется |
 | B06 | `tests/m12_web_blocks.rs`: temporary/permanent, HTTP/keep-alive/CONNECT, expiry, restart | Стенд с часами/рестартом | DeepSeek/CI; стенд — владелец | Срок и вид совпадают; 407/200 на границе; активный CONNECT не рвётся |
-| B07 | `tests/m12_web_conflict.rs`: concurrent web/TUI, conflict, draft | Обе панели | DeepSeek/CI; стенд — владелец | Одна правка applied, вторая conflict; без секрета; синхронизация ≤3 s (20 samples, p95) |
+| B07 | `tests/m12/web_acceptance.py conflict` + `tests/m12/systemd_web.sh`: concurrent web/TUI, conflict | Обе панели и draft | DeepSeek/CI; стенд — владелец | Одна правка applied, вторая conflict; без секрета; синхронизация ≤3 s (20 samples, p95) |
 | B08 | `tests/m12_web_acl.rs`: preview/order/first-match HTTP+CONNECT/preserve | Ручной ACL | DeepSeek/CI; стенд — владелец | Preview=apply; посторонние селекторы/комментарии сохранены |
 | B09 | `tests/m12_web_writes.rs`: invalid/restart-required/lost response/operation_id/retry | Рестарт writer-а | DeepSeek/CI; стенд — владелец | Состояния различимы; нет двойной записи; после смены instance/10 min нет автоповтора |
 | B10 | `tests/m12_web_sse.rs`: writer/proxy restart, instance, disconnect, slow, resync, pages | Медленная вкладка/рестарт | DeepSeek/CI; стенд — владелец | Данные stale и сходятся; страницы >100 доступны; очередь не растёт |
-| B11 | `tests/m12_web_load.sh` + `tests/m12_web_auth.rs`: sessions/SSE/writer budget | Нагрузка на стенде | DeepSeek/CI; стенд — владелец | Лимиты; RSS ≤64 MiB, FD ≤256, API p95 ≤100 ms, proxy throughput ≥95% baseline, p95 latency ≤110%; baseline — медиана трёх прогонов |
+| B11 | `tests/m12_web_load.sh` + `tests/m12/web_acceptance.py load` + `tests/m12_web_auth.rs`: sessions/SSE/writer budget | Нагрузка на стенде | DeepSeek/CI; стенд — владелец | Лимиты; RSS ≤64 MiB, FD ≤256, API p95 ≤100 ms, proxy throughput ≥95% baseline, p95 latency ≤110%; baseline — медиана трёх прогонов |
 | B12 | `tests/m08/install.sh`/`tests/m08/upgrade.sh`/`tests/m12/systemd_web.sh` | Firefox/Chromium, wide/narrow, keyboard, screenshots | DeepSeek/CI; браузер — владелец | Архив/обновление/откат сохраняют web-состояние; сценарий #27 воспроизводится |
 
 B11-пороги приняты по ревью 29.11.2026. Baseline для B11 — медиана трёх

@@ -328,6 +328,42 @@ printf '%s\n' "$local_listeners" | grep -q '127.0.0.1:7029' \
 
 check_login_and_rotation
 
+# B07: a TUI/writer change followed by a stale panel write is a conflict,
+# and the applied-to-SSE delivery is bounded.  B11: a short installed-system
+# smoke of sessions, SSE, API latency and web RSS/FD; the full load profile is
+# run by tests/m12_web_load.sh on the acceptance stand.
+for load_user in load-a load-b; do
+    if ! printf '%s\n' "$NEW_PASSWORD" |
+        "$BIN" web user add --username "$load_user" --role observer \
+        --password-stdin >/dev/null 2>&1; then
+        printf '%s\n' "$NEW_PASSWORD" |
+            "$BIN" web user passwd --username "$load_user" \
+            --password-stdin >/dev/null
+    fi
+done
+python3 "$REPO_DIR/tests/m12/web_acceptance.py" load \
+    --base-url "https://127.0.0.1:7029" --ca "$TMP/ca.pem" \
+    --account "operator:$NEW_PASSWORD" \
+    --account "load-a:$NEW_PASSWORD" --account "load-b:$NEW_PASSWORD" \
+    --sessions 6 --api-clients 2 --duration "${M12_LOAD_SECONDS:-5}" \
+    --report "$TMP/web-load.json" \
+    || fail "B11 installed web load smoke failed"
+CONFLICT_TARGET=$(python3 "$REPO_DIR/tests/m12/web_acceptance.py" first-user \
+    --base-url "https://127.0.0.1:7029" --ca "$TMP/ca.pem" \
+    --username operator --password "$NEW_PASSWORD") \
+    || fail "B07 no active proxy user is available"
+[ -n "$CONFLICT_TARGET" ] || fail "B07 selected an empty proxy user"
+python3 "$REPO_DIR/tests/m12/web_acceptance.py" conflict \
+    --base-url "https://127.0.0.1:7029" --ca "$TMP/ca.pem" \
+    --username operator --password "$NEW_PASSWORD" \
+    --control-socket /run/angara/control.sock --target "$CONFLICT_TARGET" \
+    --samples 20 --report "$TMP/conflict.json" \
+    || fail "B07 web/TUI conflict and sync check failed"
+if [ -n "${M12_REPORT_DIR:-}" ]; then
+    mkdir -p "$M12_REPORT_DIR"
+    cp "$TMP/web-load.json" "$TMP/conflict.json" "$M12_REPORT_DIR/"
+fi
+
 # No synthetic secret or PHC in the journal.
 if journalctl -u "$UNIT" --since "$START_TIME" -o cat --no-pager 2>/dev/null \
     | grep -Eq 'argon2id|M12-synthetic-password-7[12]'; then
