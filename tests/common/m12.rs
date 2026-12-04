@@ -125,6 +125,14 @@ pub async fn start_web(text: &str) -> (WebServer, SocketAddr, WebConfig) {
     (server, address, config)
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub enum WriteFault {
+    #[default]
+    None,
+    Drop,
+    Partial,
+}
+
 pub struct TestWriter {
     pub path: PathBuf,
     pub calls: Arc<AtomicUsize>,
@@ -141,6 +149,7 @@ pub struct TestWriter {
     writes: Arc<Mutex<Vec<Value>>>,
     write_result: Arc<std::sync::RwLock<Value>>,
     write_error: Arc<std::sync::RwLock<Option<Value>>>,
+    write_fault: Arc<std::sync::RwLock<WriteFault>>,
     events: broadcast::Sender<Value>,
     stop: broadcast::Sender<()>,
     task: JoinHandle<()>,
@@ -223,6 +232,7 @@ pub async fn start_writer_with_connections(
         "applied": true
     })));
     let write_error = Arc::new(std::sync::RwLock::new(None));
+    let write_fault = Arc::new(std::sync::RwLock::new(WriteFault::None));
     let (events, _) = broadcast::channel(512);
     let (stop, _) = broadcast::channel(8);
     let task_calls = Arc::clone(&calls);
@@ -239,6 +249,7 @@ pub async fn start_writer_with_connections(
     let task_writes = Arc::clone(&writes);
     let task_write_result = Arc::clone(&write_result);
     let task_write_error = Arc::clone(&write_error);
+    let task_write_fault = Arc::clone(&write_fault);
     let task_events = events.clone();
     let task_stop = stop.clone();
     let task = tokio::spawn(async move {
@@ -261,6 +272,7 @@ pub async fn start_writer_with_connections(
                 Arc::clone(&task_writes),
                 Arc::clone(&task_write_result),
                 Arc::clone(&task_write_error),
+                Arc::clone(&task_write_fault),
                 Arc::clone(&task_snapshot_calls),
                 Arc::clone(&task_subscriptions),
                 task_events.clone(),
@@ -284,9 +296,24 @@ pub async fn start_writer_with_connections(
         writes,
         write_result,
         write_error,
+        write_fault,
         events,
         stop,
         task,
+    }
+}
+
+async fn apply_write_fault(
+    reader: &mut BufReader<tokio::net::UnixStream>,
+    fault: WriteFault,
+) -> bool {
+    match fault {
+        WriteFault::None => false,
+        WriteFault::Drop => true,
+        WriteFault::Partial => {
+            let _ = reader.get_mut().write_all(b"{\"v\":1,\"id\":1").await;
+            true
+        }
     }
 }
 
@@ -305,6 +332,7 @@ async fn handle_connection(
     writes: Arc<Mutex<Vec<Value>>>,
     write_result: Arc<std::sync::RwLock<Value>>,
     write_error: Arc<std::sync::RwLock<Option<Value>>>,
+    write_fault: Arc<std::sync::RwLock<WriteFault>>,
     snapshot_calls: Arc<AtomicUsize>,
     subscriptions: Arc<AtomicUsize>,
     events: broadcast::Sender<Value>,
@@ -376,6 +404,13 @@ async fn handle_connection(
         return;
     }
     if op == "config.validate" {
+        let fault = write_fault
+            .read()
+            .map(|value| *value)
+            .unwrap_or(WriteFault::None);
+        if apply_write_fault(&mut reader, fault).await {
+            return;
+        }
         let result = reload_result
             .read()
             .map(|value| value.clone())
@@ -401,6 +436,13 @@ async fn handle_connection(
     ) {
         if let Ok(mut log) = writes.lock() {
             log.push(request.clone());
+        }
+        let fault = write_fault
+            .read()
+            .map(|value| *value)
+            .unwrap_or(WriteFault::None);
+        if apply_write_fault(&mut reader, fault).await {
+            return;
         }
         if let Some(error) = write_error.read().ok().and_then(|error| error.clone()) {
             let response = json!({
@@ -617,6 +659,12 @@ impl TestWriter {
     pub fn set_write_error(&self, value: Option<Value>) {
         if let Ok(mut error) = self.write_error.write() {
             *error = value;
+        }
+    }
+
+    pub fn set_write_fault(&self, fault: WriteFault) {
+        if let Ok(mut value) = self.write_fault.write() {
+            *value = fault;
         }
     }
 

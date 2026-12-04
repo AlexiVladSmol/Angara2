@@ -213,7 +213,16 @@
     result.className = ok ? "ok" : "stale";
     result.hidden = false;
   };
+  const unknownOutcome = () => ({
+    text: "Результат неизвестен: проверьте объект и версию, повторяйте только вручную.",
+    ok: false,
+    hold: true,
+    applied: false,
+  });
   const outcomeForWrite = (data) => {
+    if (!data || typeof data !== "object" || (!data.state && !data.code)) {
+      return unknownOutcome();
+    }
     const version = data.current_version ? " Действует версия: " + data.current_version + "." : "";
     const detail = data.detail || data.message || "";
     const fields = Array.isArray(data.fields) && data.fields.length
@@ -258,6 +267,12 @@
     const input = form.querySelector('input[name="operation_id"]');
     if (input) input.value = newOperationId();
   };
+  // The writer caches by operation_id, op and username, not by password.
+  // Changing a password starts a new intent, so it must not reuse a cached
+  // result for the previous password.
+  document.querySelectorAll('form[data-api] input[type="password"]').forEach((input) => {
+    input.addEventListener("input", () => refreshOperationId(input.form));
+  });
   const formPayload = (form) => {
     const payload = {};
     for (const [key, value] of new FormData(form)) {

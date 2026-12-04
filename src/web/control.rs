@@ -68,12 +68,23 @@ impl ControlClient {
 
     /// Sends one typed read operation.
     pub async fn request(&self, op: &str, extra: Value) -> Result<Value, ApiError> {
-        self.request_with_timeout(op, extra, READ_TIMEOUT).await
+        self.request_with_timeout(op, extra, READ_TIMEOUT, false)
+            .await
     }
 
     /// Sends one typed write operation with the writer's write budget.
     pub async fn request_write(&self, op: &str, extra: Value) -> Result<Value, ApiError> {
-        self.request_with_timeout(op, extra, WRITE_TIMEOUT).await
+        self.request_with_timeout(op, extra, WRITE_TIMEOUT, true)
+            .await
+    }
+
+    /// Sends a write-budget operation that must not create `unknown_result`.
+    ///
+    /// `config.validate` is issued through the writer but does not modify any
+    /// file, so a lost answer cannot have changed state.
+    pub async fn request_validate(&self, op: &str, extra: Value) -> Result<Value, ApiError> {
+        self.request_with_timeout(op, extra, WRITE_TIMEOUT, false)
+            .await
     }
 
     async fn request_with_timeout(
@@ -81,6 +92,7 @@ impl ControlClient {
         op: &str,
         extra: Value,
         timeout: Duration,
+        mutating: bool,
     ) -> Result<Value, ApiError> {
         let permit = Arc::clone(&self.permits)
             .try_acquire_owned()
@@ -92,7 +104,7 @@ impl ControlClient {
                 object.insert(key, value);
             }
         }
-        let result = self.exchange(&request, timeout).await;
+        let result = self.exchange(&request, timeout, mutating).await;
         drop(permit);
         result
     }
@@ -164,43 +176,70 @@ impl ControlClient {
         })
     }
 
-    async fn exchange(&self, request: &Value, timeout: Duration) -> Result<Value, ApiError> {
+    async fn exchange(
+        &self,
+        request: &Value,
+        timeout: Duration,
+        mutating: bool,
+    ) -> Result<Value, ApiError> {
         let mut stream = tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(&self.socket))
             .await
             .map_err(|_| ApiError::new(ErrorCode::Timeout, "writer connect timeout"))?
             .map_err(|_| ApiError::new(ErrorCode::Unavailable, "writer is unavailable"))?;
         let line = serde_json::to_string(request)
             .map_err(|_| ApiError::new(ErrorCode::Internal, "cannot encode web request"))?;
-        stream
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|_| ApiError::new(ErrorCode::Unavailable, "writer write failed"))?;
-        stream
-            .write_all(b"\n")
-            .await
-            .map_err(|_| ApiError::new(ErrorCode::Unavailable, "writer write failed"))?;
+        if stream.write_all(line.as_bytes()).await.is_err() {
+            return Err(after_send(mutating, "writer write failed"));
+        }
+        if stream.write_all(b"\n").await.is_err() {
+            return Err(after_send(mutating, "writer write failed"));
+        }
         let mut reader = BufReader::new(stream);
-        let Some(response) = read_line(&mut reader, Some(timeout)).await? else {
-            return Err(ApiError::new(
-                ErrorCode::Unavailable,
-                "writer closed the connection",
-            ));
+        let response = match read_line(&mut reader, Some(timeout)).await {
+            Ok(Some(response)) => response,
+            Ok(None) => {
+                return Err(after_send(mutating, "writer closed the connection"));
+            }
+            Err(error) => return Err(after_send_error(mutating, error)),
         };
-        let response: Response = serde_json::from_slice(&response)
-            .map_err(|_| ApiError::new(ErrorCode::Unavailable, "writer response is invalid"))?;
+        let response: Response = match serde_json::from_slice(&response) {
+            Ok(response) => response,
+            Err(_) => return Err(after_send(mutating, "writer response is invalid")),
+        };
         if response.v != API_VERSION {
-            return Err(ApiError::new(
-                ErrorCode::Unavailable,
+            return Err(after_send(
+                mutating,
                 "writer protocol version is not supported",
             ));
         }
         if response.ok {
-            Ok(response.result.unwrap_or(Value::Null))
+            match response.result {
+                Some(result) => Ok(result),
+                None if mutating => Err(after_send(mutating, "writer returned an empty result")),
+                None => Ok(Value::Null),
+            }
         } else {
             Err(response
                 .error
                 .unwrap_or_else(|| ApiError::new(ErrorCode::Internal, "writer returned an error")))
         }
+    }
+}
+
+/// Error after the request may have reached the writer.
+fn after_send(mutating: bool, message: &str) -> ApiError {
+    if mutating {
+        ApiError::new(ErrorCode::UnknownResult, message)
+    } else {
+        ApiError::new(ErrorCode::Unavailable, message)
+    }
+}
+
+fn after_send_error(mutating: bool, error: ApiError) -> ApiError {
+    if mutating {
+        ApiError::new(ErrorCode::UnknownResult, error.message)
+    } else {
+        error
     }
 }
 
@@ -253,4 +292,84 @@ async fn read_line(
         };
     }
     Ok(Some(line))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tokio::io::AsyncReadExt;
+    use tokio::net::UnixListener;
+
+    fn temp_socket() -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "angara-control-{}-{nanos}.sock",
+            std::process::id()
+        ))
+    }
+
+    async fn delayed_writer(path: PathBuf) -> tokio::task::JoinHandle<()> {
+        let listener = UnixListener::bind(&path).expect("bind test writer");
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buffer = [0_u8; 4096];
+            let _ = stream.read(&mut buffer).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        })
+    }
+
+    #[tokio::test]
+    async fn mutating_write_timeout_after_send_is_unknown_result() {
+        let path = temp_socket();
+        let writer = delayed_writer(path.clone()).await;
+        let client = ControlClient::new(path.clone(), 1);
+        let error = client
+            .request_with_timeout(
+                "block.set",
+                json!({"username": "alice"}),
+                Duration::from_millis(50),
+                true,
+            )
+            .await
+            .expect_err("timeout must fail");
+        assert_eq!(error.code, ErrorCode::UnknownResult);
+        writer.abort();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn read_only_write_timeout_is_not_unknown_result() {
+        let path = temp_socket();
+        let writer = delayed_writer(path.clone()).await;
+        let client = ControlClient::new(path.clone(), 1);
+        let error = client
+            .request_with_timeout(
+                "config.validate",
+                Value::Null,
+                Duration::from_millis(50),
+                false,
+            )
+            .await
+            .expect_err("timeout must fail");
+        assert_eq!(error.code, ErrorCode::Timeout);
+        writer.abort();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn missing_socket_is_unavailable_before_send() {
+        let path = temp_socket();
+        let client = ControlClient::new(path, 1);
+        let error = client
+            .request_with_timeout("block.set", json!({}), Duration::from_millis(50), true)
+            .await
+            .expect_err("missing socket must fail");
+        assert_eq!(error.code, ErrorCode::Unavailable);
+    }
 }
