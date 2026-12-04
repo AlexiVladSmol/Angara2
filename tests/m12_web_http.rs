@@ -16,6 +16,13 @@ fn origin(address: SocketAddr) -> String {
     format!("https://127.0.0.1:{}", address.port())
 }
 
+fn asset_path(html: &str, prefix: &str) -> String {
+    let start = html.find(prefix).expect("asset URL in HTML") + prefix.len();
+    let rest = &html[start..];
+    let end = rest.find('"').expect("asset URL end");
+    prefix.to_owned() + &rest[..end]
+}
+
 async fn setup(
     dir: &common::TempDir,
     extra: &str,
@@ -182,6 +189,11 @@ async fn m12_web_http02_limits_and_security_headers() {
     assert_eq!(page.head.header("access-control-allow-origin"), None);
     assert!(!page.text().contains("traceback"));
 
+    let page_text = page.text();
+    let css_path = asset_path(&page_text, "/static/app.css?v=");
+    let css_from_page = m12::get(&mut client, &host, &css_path, &[]).await;
+    assert_eq!(css_from_page.head.status, 200, "page CSS URL {css_path}");
+
     let css = m12::get(&mut client, &host, "/static/app.css", &[]).await;
     assert_eq!(css.head.status, 200);
     assert_eq!(
@@ -192,6 +204,36 @@ async fn m12_web_http02_limits_and_security_headers() {
         css.head.header("content-type"),
         Some("text/css; charset=utf-8")
     );
+
+    let version = "0123456789abcdef";
+    let css = m12::get(
+        &mut client,
+        &host,
+        &format!("/static/app.css?v={version}"),
+        &[],
+    )
+    .await;
+    assert_eq!(css.head.status, 200);
+    assert_eq!(
+        css.head.header("content-type"),
+        Some("text/css; charset=utf-8")
+    );
+    let js = m12::get(
+        &mut client,
+        &host,
+        &format!("/static/app.js?v={version}"),
+        &[],
+    )
+    .await;
+    assert_eq!(js.head.status, 200);
+    assert_eq!(
+        js.head.header("content-type"),
+        Some("text/javascript; charset=utf-8")
+    );
+    let unknown = m12::get(&mut client, &host, "/static/app.js?other=1", &[]).await;
+    assert_eq!(unknown.head.status, 400);
+    let empty = m12::get(&mut client, &host, "/static/app.css?v=", &[]).await;
+    assert_eq!(empty.head.status, 400);
 
     server.shutdown().await;
 }
