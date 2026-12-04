@@ -1,6 +1,6 @@
 # Angara — этапы разработки
 
-**M00–M11 завершены.** Следующий обязательный этап — M12, локальная web-панель управления. Первое рабочее развёртывание и публичный выпуск остаются отдельными решениями владельца.
+**M00–M12 завершены.** Первый публичный выпуск — v0.1.0, он включает все эти этапы. Первое рабочее развёртывание остаётся отдельным решением владельца.
 
 ## Первый выпуск v0.1
 
@@ -18,7 +18,7 @@
 
 Этапы M00–M08 приняты и слиты. M08 принят 19 ноября 2026 года на `515365a` и слит через PR #25 (`b1e82ef`), Issue #23 закрыто. После слияния тесты и CI доработаны в #28, #30, #32, #34, #36 и #38 без изменения `src/` и `packaging/`; принятый архив прежний. [Заключение M08](https://github.com/AlexiVladSmol/Angara/pull/25#issuecomment-7001950215) · [Полный CI с soak](https://github.com/AlexiVladSmol/Angara/actions/runs/44315861684)
 
-Установка на рабочем сервере и публикация v0.1 остаются решениями владельца.
+Установка на рабочем сервере остаётся решением владельца.
 
 M02 реализует лимиты, необходимые DNS/connect; M03 и M04 — необходимые пределы сетевых путей; M05 — лимиты auth; M06 — handshake и TLS buffering. M07 объединяет их эксплуатационные настройки и проверяет весь жизненный цикл. Защита ресурсов добавляется вместе с соответствующей функцией.
 
@@ -31,9 +31,9 @@ M06 даёт настоящий защищённый ingress, но release/эк�
 | M09 — parent proxy / v0.2 | HTTP/TLS до родителя, отдельные credentials, egress, CONNECT к проверенному IP и защита от петель | DONE. [PR #45](https://github.com/AlexiVladSmol/Angara/pull/45) слит в `83a468c`, [Issue #42](https://github.com/AlexiVladSmol/Angara/issues/42) закрыта. На `b9e0cb4` прошёл [полный CI с часовым soak](https://github.com/AlexiVladSmol/Angara/actions/runs/45135038640) |
 | M10 — HTTP cache / v0.3, ОБЯЗАТЕЛЬНО | Ограниченный HTTP-кеш в RAM для прямых маршрутов. Дисковый кеш требует отдельного решения | DONE. [PR #5](https://github.com/AlexiVladSmol/Angara2/pull/5) слит в `a53d3e6`, задача [#1](https://github.com/AlexiVladSmol/Angara2/issues/1) закрыта. В [приёмочном прогоне](https://github.com/AlexiVladSmol/Angara2/actions/runs/45827741649) прошли 12 проверок, включая часовой soak. Доработки по задачам [#6](https://github.com/AlexiVladSmol/Angara2/issues/6), [#7](https://github.com/AlexiVladSmol/Angara2/issues/7) и [#8](https://github.com/AlexiVladSmol/Angara2/issues/8) слиты через [PR #9](https://github.com/AlexiVladSmol/Angara2/pull/9), [PR #10](https://github.com/AlexiVladSmol/Angara2/pull/10) и [PR #11](https://github.com/AlexiVladSmol/Angara2/pull/11). Итоговый [CI на `69d7093`](https://github.com/AlexiVladSmol/Angara2/actions/runs/45997965127) прошёл |
 | M11 — TUI, ОБЯЗАТЕЛЬНО | Локальный API, статус, соединения, users/ACL, конфигурация, ресурсы и egress | DONE: TUI, JSONL API v1, writer, users v2, блокировки и ACL; PR #26 слит в `28fb332`, Issue #18 и стендовая #20 закрыты. Полный soak [46189854917](https://github.com/AlexiVladSmol/Angara2/actions/runs/46189854917) прошёл; M11 завершён 29.11.2026 |
-| M12 — локальная web-панель, ОБЯЗАТЕЛЬНО | M11 | Отдельная `angara-web.service`, HTTPS, web-учётки/роли, мониторинг, users/blocks, ACL/config, SSE, упаковка и приёмка. Bind настраиваемый, по умолчанию `127.0.0.1:7029`; служба выключена по умолчанию. Контракт — [M12_WEB](tasks/M12_WEB.md). Задачи: [#28](https://github.com/AlexiVladSmol/Angara2/issues/28)–[#34](https://github.com/AlexiVladSmol/Angara2/issues/34) | B01–B12 по [M12_WEB](tasks/M12_WEB.md); отдельный milestone/релиз, не блокирует v0.1 до решения владельца |
+| M12 — локальная web-панель, ОБЯЗАТЕЛЬНО | Отдельная `angara-web.service`, HTTPS, web-учётки/роли, мониторинг, users/blocks, ACL/config, SSE, упаковка и приёмка. Bind настраиваемый, по умолчанию `127.0.0.1:7029`; служба выключена по умолчанию. Контракт — [M12_WEB](tasks/M12_WEB.md). Задачи: [#28](https://github.com/AlexiVladSmol/Angara2/issues/28)–[#34](https://github.com/AlexiVladSmol/Angara2/issues/34) | DONE: B01–B12 приняты 04.12.2026, [отчёт](https://github.com/AlexiVladSmol/Angara2/issues/34). Часовой soak [47198008243](https://github.com/AlexiVladSmol/Angara2/actions/runs/47198008243) прошёл. Входит в v0.1.0 |
 
-Стендовая [проверка Squid с TLS и Basic](https://github.com/AlexiVladSmol/Angara/issues/46) на реальном родителе выполнена до первого рабочего развёртывания. M12 — обязательный отдельный milestone/релиз; контракт и B01–B12 — [M12_WEB](tasks/M12_WEB.md), задачи #28–#34. Web-служба выключена по умолчанию. M11 завершён 29.11.2026: исправления #25/#26 слиты в `28fb332`, #18/#20 закрыты, soak [46189854917](https://github.com/AlexiVladSmol/Angara2/actions/runs/46189854917) прошёл. После v0.1 планируются испытания других Linux-дистрибутивов; конкретная матрица уточняется отдельно. Дополнительные задачи: bandwidth limits, квоты трафика, auth backend, ARM64 и пакеты. Они получают собственные решения и задания; не добавляются в реализацию случайно.
+Стендовая [проверка Squid с TLS и Basic](https://github.com/AlexiVladSmol/Angara/issues/46) на реальном родителе выполнена до первого рабочего развёртывания. M11 завершён 29.11.2026: исправления #25/#26 слиты в `28fb332`, #18/#20 закрыты, soak [46189854917](https://github.com/AlexiVladSmol/Angara2/actions/runs/46189854917) прошёл. После v0.1 планируются испытания других Linux-дистрибутивов; конкретная матрица уточняется отдельно. Дополнительные задачи: bandwidth limits, квоты трафика, auth backend, ARM64 и пакеты. Они получают собственные решения и задания; не добавляются в реализацию случайно.
 
 ## Порядок выдачи заданий
 
