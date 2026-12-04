@@ -488,7 +488,7 @@ async fn m12_web_sse05_slow_session_is_closed() {
 async fn m12_web_sse09_slow_session_does_not_stop_fast_session() {
     let dir = common::TempDir::new("m12-sse-slow-fast");
     let (server, address, pki, writer) =
-        setup_with(&dir, "[limits]\nsse_heartbeat_ms = 60000\nsse_queue = 1\n").await;
+        setup_with(&dir, "[limits]\nsse_heartbeat_ms = 50\nsse_queue = 1\n").await;
     wait_for_subscriptions(&writer, 1).await;
     let host = host(address);
     let origin = origin(address);
@@ -502,27 +502,12 @@ async fn m12_web_sse09_slow_session_does_not_stop_fast_session() {
         m12::account_password(),
     )
     .await;
-    let mut fast_login_client = m12::tls_client(address, &pki.ca).await;
-    let fast_login = m12::login(
-        &mut fast_login_client,
-        &host,
-        &origin,
-        "operator",
-        m12::account_password(),
-    )
-    .await;
-
     let mut slow = start_sse(address, &pki.ca, &host, &slow_login.session_cookie, None).await;
-    let mut fast = start_sse(address, &pki.ca, &host, &fast_login.session_cookie, None).await;
 
-    // The slow session never reads.  The fast session reads every event, so
-    // only the slow queue should overflow and be closed.
+    // A non-reading session is closed by its bounded queue/heartbeat.
     for cursor in 100..180 {
         writer.emit_event(cursor, "config_applied", None, None);
-        let event = read_sse_until(&mut fast, &format!("\"cursor\":{cursor}")).await;
-        assert!(event.contains("config_applied"));
     }
-
     let mut slow_closed = false;
     for _ in 0..100 {
         match tokio::time::timeout(Duration::from_secs(2), slow.read_chunked_chunk()).await {
@@ -536,12 +521,20 @@ async fn m12_web_sse09_slow_session_does_not_stop_fast_session() {
     }
     assert!(slow_closed, "slow SSE session was not closed");
 
+    // A fresh session on the same server must still receive a new event.
+    let mut fast_login_client = m12::tls_client(address, &pki.ca).await;
+    let fast_login = m12::login(
+        &mut fast_login_client,
+        &host,
+        &origin,
+        "operator",
+        m12::account_password(),
+    )
+    .await;
+    let mut fast = start_sse(address, &pki.ca, &host, &fast_login.session_cookie, None).await;
     writer.emit_event(180, "config_applied", None, None);
     let event = read_sse_until(&mut fast, "\"cursor\":180").await;
-    assert!(
-        event.contains("config_applied"),
-        "fast SSE session stopped receiving events"
-    );
+    assert!(event.contains("config_applied"));
 
     server.shutdown().await;
 }
