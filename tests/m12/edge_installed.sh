@@ -34,7 +34,7 @@ chmod 0640 "$TMP/users.toml"
 install -m 0640 -o root -g angara "$TMP/users.toml" /etc/angara/users.toml
 
 {
-    cat "$REPO_DIR/examples/minimal.toml"
+    cat "$REPO_DIR/examples/m03-http-local.toml"
     cat <<'EOF'
 
 [auth]
@@ -47,7 +47,13 @@ chown root:angara "$TMP/angara.toml"
 chmod 0640 "$TMP/angara.toml"
 install -m 0640 -o root -g angara "$TMP/angara.toml" /etc/angara/angara.toml
 
-M12_REPORT_DIR=${M12_REPORT_DIR:-"$PWD/m12-reports/edge"} \
+REPORT_DIR=${M12_REPORT_DIR:-"$PWD/m12-reports/edge"}
+mkdir -p "$REPORT_DIR"
+
+M12_REPORT_DIR="$REPORT_DIR" \
+M12_EDGE_REPORT="$REPORT_DIR/installed.tsv" \
+M12_EDGE_PROXY_CHECK=1 \
+M12_EDGE_MODE=1 \
     bash "$REPO_DIR/tests/m12/systemd_web.sh"
 
 log "M12.8 installed edge checks passed"

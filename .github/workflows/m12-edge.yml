@@ -2,6 +2,18 @@ name: M12 edge acceptance
 
 on:
   workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/m12-edge.yml
+      - tests/m12/edge_unit.sh
+      - tests/m12/edge_installed.sh
+      - tests/m12/systemd_web.sh
+      - tests/m12_web_sse.rs
+      - tests/m12_web_auth.rs
+      - tests/common/m12.rs
+      - src/web/control.rs
+      - src/web/server.rs
+      - docs/TEST_STRATEGY.md
 
 permissions:
   contents: read
@@ -21,20 +33,22 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Empty web store
-        run: cargo test --locked --test m12_web_auth m12_web_auth01_empty_store_and_proxy_user_are_rejected -- --exact --nocapture
+      - name: Run edge unit scenarios
+        env:
+          M12_REPORT_DIR: ${{ github.workspace }}/m12-reports/unit
+        run: bash tests/m12/edge_unit.sh
 
-      - name: Writer restart resync
-        run: cargo test --locked --test m12_web_sse m12_web_sse04_writer_restart_marks_sessions_stale_and_reconnects -- --exact --nocapture
+      - name: Make unit reports readable
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" m12-reports 2>/dev/null || true
 
-      - name: Slow SSE closure
-        run: |
-          cargo test --locked --test m12_web_sse m12_web_sse05_slow_session_is_closed -- --exact --nocapture
-          cargo test --locked --test m12_web_sse m12_web_sse07_heartbeat_queue_closes_slow_session -- --exact --nocapture
-          cargo test --locked --test m12_web_sse m12_web_sse08_catch_up_overflow_resyncs -- --exact --nocapture
-
-      - name: Control client timeout mapping
-        run: cargo test --locked --lib web::control::tests -- --nocapture
+      - name: Upload unit reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: m12-edge-unit-reports
+          path: m12-reports/unit/
+          if-no-files-found: ignore
 
   installed:
     name: Installed empty store, stopped writer, non-loopback
@@ -77,22 +91,22 @@ jobs:
             env M12_REPORT_DIR="$PWD/m12-reports/edge" \
             bash tests/m12/edge_installed.sh
 
-      - name: Collect journals on failure
-        if: failure()
-        run: |
-          mkdir -p m12-reports/edge
-          sudo journalctl -u angara.service -u angara-control.service \
-            -u angara-web.service -n 300 --no-pager \
-            >m12-reports/edge/journal.txt 2>&1 || true
-
       - name: Make reports readable
         if: always()
         run: sudo chown -R "$(id -u):$(id -g)" m12-reports 2>/dev/null || true
 
-      - name: Upload reports
+      - name: Collect journals on failure
+        if: failure()
+        run: |
+          mkdir -p m12-reports/edge
+          sudo journalctl -o cat -u angara.service -u angara-control.service \
+            -u angara-web.service -n 300 --no-pager \
+            >m12-reports/edge/journal.txt 2>&1 || true
+
+      - name: Upload installed reports
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: m12-edge-reports
-          path: m12-reports/
+          name: m12-edge-installed-reports
+          path: m12-reports/edge/
           if-no-files-found: ignore
