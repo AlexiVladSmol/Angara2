@@ -9,6 +9,8 @@ set -euo pipefail
 source "$(dirname -- "$0")/../m08/common.sh"
 
 require_root
+[ "${M12_EDGE_DESTRUCTIVE:-0}" = 1 ] \
+    || fail "set M12_EDGE_DESTRUCTIVE=1 to rewrite /etc/angara and web test state"
 BIN=${M08_BIN:-/usr/local/bin/angara}
 [ -x "$BIN" ] || fail "installed binary is missing: $BIN"
 

@@ -143,6 +143,22 @@ async fn start_sse(
     client
 }
 
+async fn start_sse_buffered(
+    address: SocketAddr,
+    ca: &std::path::Path,
+    host: &str,
+    session: &str,
+    buffer: u32,
+) -> common::m03::RawClient<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
+    let mut client = m12::tls_client_with_buffer(address, ca, buffer).await;
+    let cookie = format!("__Host-angara_session={session}");
+    let bytes = m12::request_bytes("GET", "/api/events", host, &[("Cookie", &cookie)], b"");
+    client.send(&bytes).await.expect("send SSE");
+    let head = client.read_head_response().await.expect("SSE head");
+    assert_eq!(head.head.status, 200);
+    client
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn m12_web_sse01_one_stream_per_session_and_logout_close() {
     let dir = common::TempDir::new("m12-sse-logout");
@@ -488,7 +504,7 @@ async fn m12_web_sse05_slow_session_is_closed() {
 async fn m12_web_sse09_slow_session_does_not_stop_fast_session() {
     let dir = common::TempDir::new("m12-sse-slow-fast");
     let (server, address, pki, writer) =
-        setup_with(&dir, "[limits]\nsse_heartbeat_ms = 50\nsse_queue = 1\n").await;
+        setup_with(&dir, "[limits]\nsse_heartbeat_ms = 60000\nsse_queue = 8\n").await;
     wait_for_subscriptions(&writer, 1).await;
     let host = host(address);
     let origin = origin(address);
@@ -502,38 +518,48 @@ async fn m12_web_sse09_slow_session_does_not_stop_fast_session() {
         m12::account_password(),
     )
     .await;
-    let mut slow = start_sse(address, &pki.ca, &host, &slow_login.session_cookie, None).await;
-
-    // A non-reading session is closed by its bounded queue/heartbeat.
-    for cursor in 100..180 {
-        writer.emit_event(cursor, "config_applied", None, None);
-    }
-    let mut slow_closed = false;
-    for _ in 0..100 {
-        match tokio::time::timeout(Duration::from_secs(2), slow.read_chunked_chunk()).await {
-            Ok(Ok(None)) | Ok(Err(_)) => {
-                slow_closed = true;
-                break;
-            }
-            Ok(Ok(Some(_))) => continue,
-            Err(_) => break,
-        }
-    }
-    assert!(slow_closed, "slow SSE session was not closed");
-
-    // A fresh session on the same server must still receive a new event.
     let mut fast_login_client = m12::tls_client(address, &pki.ca).await;
     let fast_login = m12::login(
         &mut fast_login_client,
         &host,
         &origin,
-        "operator",
+        "observer",
         m12::account_password(),
     )
     .await;
+
+    // Both sessions are open before the first event.  The admin session has a
+    // tiny receive buffer and never reads; the observer session reads each
+    // event and never sees the admin-only detail field.
+    let mut slow =
+        start_sse_buffered(address, &pki.ca, &host, &slow_login.session_cookie, 1024).await;
     let mut fast = start_sse(address, &pki.ca, &host, &fast_login.session_cookie, None).await;
-    writer.emit_event(180, "config_applied", None, None);
-    let event = read_sse_until(&mut fast, "\"cursor\":180").await;
+    let detail = "x".repeat(32 * 1024);
+
+    for cursor in 100..420 {
+        writer.emit_event(cursor, "config_applied", None, Some(&detail));
+        let event = read_sse_until(&mut fast, &format!("\"cursor\":{cursor}")).await;
+        assert!(event.contains("config_applied"));
+        assert!(!event.contains(&detail));
+    }
+
+    let mut slow_closed = false;
+    for _ in 0..1000 {
+        match tokio::time::timeout(Duration::from_millis(100), slow.read_chunked_chunk()).await {
+            Ok(Ok(None)) | Ok(Err(_)) => {
+                slow_closed = true;
+                break;
+            }
+            Ok(Ok(Some(_))) => continue,
+            Err(_) => continue,
+        }
+    }
+    assert!(slow_closed, "slow SSE session was not closed");
+
+    // The observer session stayed open and receives the next event without a
+    // reconnect, after the slow admin stream was removed.
+    writer.emit_event(420, "config_applied", None, None);
+    let event = read_sse_until(&mut fast, "\"cursor\":420").await;
     assert!(event.contains("config_applied"));
 
     server.shutdown().await;

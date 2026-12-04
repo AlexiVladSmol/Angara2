@@ -88,7 +88,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo --preserve-env=M08_BIN \
-            env M12_REPORT_DIR="$PWD/m12-reports/edge" \
+            env M12_EDGE_DESTRUCTIVE=1 M12_REPORT_DIR="$PWD/m12-reports/edge" \
             bash tests/m12/edge_installed.sh
 
       - name: Make reports readable

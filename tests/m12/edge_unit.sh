@@ -12,20 +12,20 @@ export CARGO_TERM_COLOR=never
 failed=0
 
 run_case() {
-    local name=$1
-    shift
+    local name=$1 expected=$2
+    shift 2
     local log=$REPORT_DIR/$name.log
     local count=0
     if "$@" >"$log" 2>&1; then
         count=$(sed -n 's/^test result: ok\. \([0-9][0-9]*\) passed;.*/\1/p' "$log" |
             awk '{sum += $1} END {print sum + 0}')
     fi
-    if [ "$count" -gt 0 ]; then
+    if [ "$count" -eq "$expected" ]; then
         printf '%s\tpass\n' "$name" >>"$REPORT"
         printf 'PASS %s (%s tests)\n' "$name" "$count"
     else
         printf '%s\tfail\n' "$name" >>"$REPORT"
-        printf 'FAIL %s\n' "$name" >&2
+        printf 'FAIL %s (expected %s tests, got %s)\n' "$name" "$expected" "$count" >&2
         tail -40 "$log" >&2 || true
         failed=1
     fi
@@ -42,17 +42,17 @@ run_slow_sse() {
         m12_web_sse09_slow_session_does_not_stop_fast_session -- --exact --nocapture
 }
 
-run_case empty_store \
+run_case empty_store 1 \
     cargo test --locked --test m12_web_auth \
     m12_web_auth01_empty_store_and_proxy_user_are_rejected -- --exact --nocapture
-run_case writer_restart_resync \
+run_case writer_restart_resync 1 \
     cargo test --locked --test m12_web_sse \
     m12_web_sse04_writer_restart_marks_sessions_stale_and_reconnects -- --exact --nocapture
-run_case slow_sse run_slow_sse
-run_case wildcard_rejected \
+run_case slow_sse 4 run_slow_sse
+run_case wildcard_rejected 1 \
     cargo test --locked --test m12_web_auth \
     m12_web_auth05_config_rejects_wildcard_and_low_port -- --exact --nocapture
-run_case control_client_timeout \
+run_case control_client_timeout 3 \
     cargo test --locked --lib web::control::tests -- --nocapture
 
 printf 'report=%s\n' "$REPORT"

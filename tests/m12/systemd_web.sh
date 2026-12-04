@@ -25,6 +25,7 @@ HTTP_PID=
 PROXY_ORIGIN_PID=
 REINSTALL_DIR=
 EDGE_REPORT=${M12_EDGE_REPORT:-}
+EDGE_SCENARIO=installed
 if [ -n "$EDGE_REPORT" ]; then
     mkdir -p "$(dirname "$EDGE_REPORT")"
     printf 'scenario\tresult\n' >"$EDGE_REPORT"
@@ -44,7 +45,7 @@ cleanup() {
     rm -rf "$TMP"
     [ -z "$REINSTALL_DIR" ] || rm -rf "$REINSTALL_DIR"
 }
-trap 'rc=$?; if [ "$rc" -ne 0 ]; then edge_result installed fail; journalctl -o cat -u "$UNIT" -n 120 --no-pager >&2 2>&1 || true; systemctl status "$UNIT" --no-pager >&2 2>&1 || true; fi; cleanup' EXIT HUP INT TERM
+trap 'rc=$?; if [ "$rc" -ne 0 ]; then edge_result "${EDGE_SCENARIO}" fail; journalctl -o cat -u "$UNIT" -n 120 --no-pager >&2 2>&1 || true; systemctl status "$UNIT" --no-pager >&2 2>&1 || true; fi; cleanup' EXIT HUP INT TERM
 
 web_active() {
     systemctl is-active --quiet "$UNIT"
@@ -304,6 +305,7 @@ rm -f "$ACCOUNTS"
 
 # An empty store must fail closed: the page says the login is not configured
 # and credentials are rejected.  Then the CLI creates the first admin.
+EDGE_SCENARIO=empty_store
 systemctl reset-failed "$UNIT" >/dev/null 2>&1 || true
 systemctl start "$UNIT"
 wait_web_active
@@ -368,6 +370,7 @@ check_login_and_rotation
 edge_result empty_store pass
 
 # A stopped writer is a safe unavailable state, and the proxy stays up.
+EDGE_SCENARIO=writer_stop_start
 login_web "$TMP/writer.jar" "$TMP/writer.html"
 systemctl stop angara-control.service
 for _ in $(seq 1 100); do
@@ -417,6 +420,7 @@ done
 assert_eq "$CODE" "200" "users API after writer restart"
 edge_result writer_stop_start pass
 
+EDGE_SCENARIO=installed
 # B07: a TUI/writer change followed by a stale panel write is a conflict,
 # and the applied-to-SSE delivery is bounded.  B11: a short installed-system
 # smoke of sessions, SSE, API latency and web RSS/FD; the full load profile is
@@ -462,6 +466,7 @@ if journalctl -u "$UNIT" --since "$START_TIME" -o cat --no-pager 2>/dev/null \
 fi
 
 # --- non-loopback bind -----------------------------------------------------
+EDGE_SCENARIO=nonloopback
 systemctl stop "$UNIT"
 wait_web_gone
 ip link add "$DUMMY" type veth peer name "${DUMMY}peer"
@@ -485,6 +490,7 @@ code=$(curl_web -o /dev/null -w '%{http_code}' "https://$DUMMY_ADDR:7029/login")
 assert_eq "$code" "200" "non-loopback TLS page"
 ip link del "$DUMMY"
 edge_result nonloopback pass
+EDGE_SCENARIO=installed
 
 # --- missing address and port conflict fail closed -------------------------
 systemctl stop "$UNIT"
