@@ -22,10 +22,22 @@ DUMMY=m12dummy
 DUMMY_ADDR=10.203.0.1
 MISSING_ADDR=10.203.0.2
 HTTP_PID=
+PROXY_ORIGIN_PID=
 REINSTALL_DIR=
+EDGE_REPORT=${M12_EDGE_REPORT:-}
+EDGE_SCENARIO=installed
+if [ -n "$EDGE_REPORT" ]; then
+    mkdir -p "$(dirname "$EDGE_REPORT")"
+    printf 'scenario\tresult\n' >"$EDGE_REPORT"
+fi
+
+edge_result() {
+    [ -z "$EDGE_REPORT" ] || printf '%s\t%s\n' "$1" "$2" >>"$EDGE_REPORT"
+}
 
 cleanup() {
     [ -z "$HTTP_PID" ] || kill "$HTTP_PID" 2>/dev/null || true
+    [ -z "$PROXY_ORIGIN_PID" ] || kill "$PROXY_ORIGIN_PID" 2>/dev/null || true
     systemctl stop "$UNIT" >/dev/null 2>&1 || true
     systemctl disable "$UNIT" >/dev/null 2>&1 || true
     systemctl reset-failed "$UNIT" >/dev/null 2>&1 || true
@@ -33,7 +45,7 @@ cleanup() {
     rm -rf "$TMP"
     [ -z "$REINSTALL_DIR" ] || rm -rf "$REINSTALL_DIR"
 }
-trap 'rc=$?; if [ "$rc" -ne 0 ]; then journalctl -u "$UNIT" -n 120 --no-pager >&2 2>&1 || true; systemctl status "$UNIT" --no-pager >&2 2>&1 || true; fi; cleanup' EXIT HUP INT TERM
+trap 'rc=$?; if [ "$rc" -ne 0 ]; then edge_result "${EDGE_SCENARIO}" fail; journalctl -o cat -u "$UNIT" -n 120 --no-pager >&2 2>&1 || true; systemctl status "$UNIT" --no-pager >&2 2>&1 || true; fi; cleanup' EXIT HUP INT TERM
 
 web_active() {
     systemctl is-active --quiet "$UNIT"
@@ -180,11 +192,8 @@ raise SystemExit(1)
 PY
 }
 
-login_web() {
-    local jar=$1 page=$2
-    curl_web -c "$jar" -o "$page" https://127.0.0.1:7029/login
-    local csrf
-    csrf=$(python3 - "$page" <<'PY'
+csrf_from_page() {
+    python3 - "$1" <<'PY'
 import re
 import sys
 body = open(sys.argv[1], "rb").read()
@@ -193,7 +202,13 @@ if not match:
     raise SystemExit(1)
 print(match.group(1).decode())
 PY
-)
+}
+
+login_web() {
+    local jar=$1 page=$2
+    curl_web -c "$jar" -o "$page" https://127.0.0.1:7029/login
+    local csrf
+    csrf=$(csrf_from_page "$page")
     local code
     code=$(curl_web -b "$jar" -c "$jar" -o /dev/null -w '%{http_code}' \
         -H 'Origin: https://127.0.0.1:7029' \
@@ -287,6 +302,31 @@ systemctl is-active --quiet angara-control.service || fail "writer did not start
 generate_tls 127.0.0.1
 write_web_config "127.0.0.1:7029"
 rm -f "$ACCOUNTS"
+
+# An empty store must fail closed: the page says the login is not configured
+# and credentials are rejected.  Then the CLI creates the first admin.
+EDGE_SCENARIO=empty_store
+systemctl reset-failed "$UNIT" >/dev/null 2>&1 || true
+systemctl start "$UNIT"
+wait_web_active
+wait_web_http
+curl_web -c "$TMP/empty.jar" -o "$TMP/empty.html" \
+    https://127.0.0.1:7029/login
+grep -q 'Вход не настроен' "$TMP/empty.html" \
+    || fail "empty web store does not report an unconfigured login"
+EMPTY_CSRF=$(csrf_from_page "$TMP/empty.html")
+EMPTY_CODE=$(curl_web -b "$TMP/empty.jar" -c "$TMP/empty.jar" \
+    -o /dev/null -w '%{http_code}' \
+    -H 'Origin: https://127.0.0.1:7029' \
+    -H 'Content-Type: application/x-www-form-urlencoded' \
+    --data-urlencode "csrf=$EMPTY_CSRF" \
+    --data-urlencode 'username=operator' \
+    --data-urlencode "password=$PASSWORD" \
+    https://127.0.0.1:7029/login)
+assert_eq "$EMPTY_CODE" "401" "empty web store login"
+systemctl stop "$UNIT"
+wait_web_gone
+
 printf '%s\n' "$PASSWORD" | "$BIN" web user add --username operator --role admin \
     --password-stdin >/dev/null
 assert_eq "$(stat -c '%a' "$ACCOUNTS")" "640" "web accounts mode"
@@ -327,11 +367,65 @@ printf '%s\n' "$local_listeners" | grep -q '127.0.0.1:7029' \
     || fail "web bound a wildcard address"
 
 check_login_and_rotation
+edge_result empty_store pass
 
+# A stopped writer is a safe unavailable state, and the proxy stays up.
+EDGE_SCENARIO=writer_stop_start
+login_web "$TMP/writer.jar" "$TMP/writer.html"
+systemctl stop angara-control.service
+for _ in $(seq 1 100); do
+    systemctl is-active --quiet angara-control.service || break
+    sleep 0.1
+done
+! systemctl is-active --quiet angara-control.service \
+    || fail "writer did not stop for the edge test"
+WRITER_CODE=$(curl_web -b "$TMP/writer.jar" -o "$TMP/writer.json" \
+    -w '%{http_code}' https://127.0.0.1:7029/api/users)
+assert_eq "$WRITER_CODE" "503" "users API with stopped writer"
+grep -q '"code":"unavailable"' "$TMP/writer.json" \
+    || fail "stopped writer did not return unavailable"
+curl_web -b "$TMP/writer.jar" -o "$TMP/writer.html" \
+    https://127.0.0.1:7029/overview
+grep -Eq 'Данные устарели|Writer недоступен' "$TMP/writer.html" \
+    || fail "overview does not mark a stopped writer as stale"
+systemctl is-active --quiet angara.service \
+    || fail "proxy stopped together with the writer"
+if [ "${M12_EDGE_PROXY_CHECK:-0}" = 1 ]; then
+    python3 -m http.server 18080 --bind 127.0.0.1 \
+        >"$TMP/proxy-origin.log" 2>&1 &
+    PROXY_ORIGIN_PID=$!
+    wait_port 127.0.0.1 18080
+    PROXY_CODE=$(curl --noproxy '' --proxy http://127.0.0.1:3128 \
+        --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' \
+        http://127.0.0.1:18080/ 2>/dev/null || true)
+    kill "$PROXY_ORIGIN_PID" 2>/dev/null || true
+    wait "$PROXY_ORIGIN_PID" 2>/dev/null || true
+    PROXY_ORIGIN_PID=
+    assert_eq "$PROXY_CODE" "200" "proxy request with stopped writer"
+    edge_result proxy_alive pass
+fi
+systemctl start angara-control.service
+for _ in $(seq 1 100); do
+    systemctl is-active --quiet angara-control.service && break
+    sleep 0.1
+done
+systemctl is-active --quiet angara-control.service \
+    || fail "writer did not restart"
+for _ in $(seq 1 100); do
+    CODE=$(curl_web -b "$TMP/writer.jar" -o /dev/null -w '%{http_code}' \
+        https://127.0.0.1:7029/api/users 2>/dev/null || true)
+    [ "$CODE" = "200" ] && break
+    sleep 0.1
+done
+assert_eq "$CODE" "200" "users API after writer restart"
+edge_result writer_stop_start pass
+
+EDGE_SCENARIO=installed
 # B07: a TUI/writer change followed by a stale panel write is a conflict,
 # and the applied-to-SSE delivery is bounded.  B11: a short installed-system
 # smoke of sessions, SSE, API latency and web RSS/FD; the full load profile is
 # run by tests/m12_web_load.sh on the acceptance stand.
+if [ "${M12_EDGE_MODE:-0}" != 1 ]; then
 for load_user in load-a load-b; do
     if ! printf '%s\n' "$NEW_PASSWORD" |
         "$BIN" web user add --username "$load_user" --role observer \
@@ -363,6 +457,7 @@ if [ -n "${M12_REPORT_DIR:-}" ]; then
     mkdir -p "$M12_REPORT_DIR"
     cp "$TMP/web-load.json" "$TMP/conflict.json" "$M12_REPORT_DIR/"
 fi
+fi
 
 # No synthetic secret or PHC in the journal.
 if journalctl -u "$UNIT" --since "$START_TIME" -o cat --no-pager 2>/dev/null \
@@ -371,6 +466,7 @@ if journalctl -u "$UNIT" --since "$START_TIME" -o cat --no-pager 2>/dev/null \
 fi
 
 # --- non-loopback bind -----------------------------------------------------
+EDGE_SCENARIO=nonloopback
 systemctl stop "$UNIT"
 wait_web_gone
 ip link add "$DUMMY" type veth peer name "${DUMMY}peer"
@@ -393,6 +489,8 @@ ss -ltnp 2>/dev/null | grep -q "$DUMMY_ADDR:7029" \
 code=$(curl_web -o /dev/null -w '%{http_code}' "https://$DUMMY_ADDR:7029/login")
 assert_eq "$code" "200" "non-loopback TLS page"
 ip link del "$DUMMY"
+edge_result nonloopback pass
+EDGE_SCENARIO=installed
 
 # --- missing address and port conflict fail closed -------------------------
 systemctl stop "$UNIT"
@@ -459,4 +557,5 @@ if [ -n "${M12_ARCHIVE:-}" ]; then
         "web TLS key preserved by repeat install"
 fi
 
+edge_result installed pass
 log "M12 systemd checks passed"

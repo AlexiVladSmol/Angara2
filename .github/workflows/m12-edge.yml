@@ -1,0 +1,112 @@
+name: M12 edge acceptance
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/m12-edge.yml
+      - tests/m12/edge_unit.sh
+      - tests/m12/edge_installed.sh
+      - tests/m12/systemd_web.sh
+      - tests/m12_web_sse.rs
+      - tests/m12_web_auth.rs
+      - tests/common/m12.rs
+      - src/web/control.rs
+      - src/web/server.rs
+      - docs/TEST_STRATEGY.md
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  unit:
+    name: Empty store, writer loss, slow SSE
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run edge unit scenarios
+        env:
+          M12_REPORT_DIR: ${{ github.workspace }}/m12-reports/unit
+        run: bash tests/m12/edge_unit.sh
+
+      - name: Make unit reports readable
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" m12-reports 2>/dev/null || true
+
+      - name: Upload unit reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: m12-edge-unit-reports
+          path: m12-reports/unit/
+          if-no-files-found: ignore
+
+  installed:
+    name: Installed empty store, stopped writer, non-loopback
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Build release B
+        run: |
+          set -euo pipefail
+          HEAD_SHA=$(git rev-parse HEAD)
+          packaging/build-release.sh \
+            --source-sha "$HEAD_SHA" \
+            --packager-sha "$HEAD_SHA" \
+            --output-dir target/release-artifacts/b
+
+      - name: Install release B
+        run: |
+          set -euo pipefail
+          ARCHIVE=$(ls target/release-artifacts/b/*.tar.gz)
+          SHA=$(awk '{print $1}' target/release-artifacts/b/SHA256SUMS)
+          printf '%s  %s\n' "$SHA" "$ARCHIVE" | sha256sum -c - >/dev/null
+          mkdir -p extracted
+          tar -xzf "$ARCHIVE" -C extracted --no-same-owner --same-permissions
+          TOP=$(find extracted -mindepth 1 -maxdepth 1 -type d -name 'angara-*' -print -quit)
+          sudo chmod 0755 /usr/local/bin /usr/local/sbin
+          sudo "$TOP/install.sh" --archive "$PWD/$ARCHIVE" --sha256 "$SHA" \
+            --expected-source-sha "$(git rev-parse HEAD)"
+          echo "M08_BIN=/usr/local/bin/angara" >>"$GITHUB_ENV"
+
+      - name: Run installed edge checks
+        run: |
+          set -euo pipefail
+          sudo --preserve-env=M08_BIN \
+            env M12_EDGE_DESTRUCTIVE=1 M12_REPORT_DIR="$PWD/m12-reports/edge" \
+            bash tests/m12/edge_installed.sh
+
+      - name: Make reports readable
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" m12-reports 2>/dev/null || true
+
+      - name: Collect journals on failure
+        if: failure()
+        run: |
+          mkdir -p m12-reports/edge
+          sudo journalctl -o cat -u angara.service -u angara-control.service \
+            -u angara-web.service -n 300 --no-pager \
+            >m12-reports/edge/journal.txt 2>&1 || true
+
+      - name: Upload installed reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: m12-edge-installed-reports
+          path: m12-reports/edge/
+          if-no-files-found: ignore
