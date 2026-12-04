@@ -211,3 +211,9 @@ M06 [ACCEPTED Codex](https://github.com/AlexeiSmol/Angara/pull/19#issuecomment-6
 | D75 | `angara-web` — отдельный UID без root, членство в `/etc/group` `angara`/`angara-admin`; `InaccessiblePaths=/etc/angara` обязателен. `control-read.sock` не скрывается (пересоздаётся при рестарте), а `0600 angara` даёт `EACCES` для `angara-web`; это проверяется тестом. | Issue #27, уточнение по unit-изоляции |
 | D76 | Web→writer: 1 подписка + до 4 запросов; отдельные cursor/очередь на сессию, bounded SSE и сессии; `operation_id` web — `web-` + 128-bit random. Точные лимиты и B11-пороги — в [M12_WEB](tasks/M12_WEB.md); пороги приняты по ревью 29.11.2026, baseline — медиана трёх прогонов. | Issue #27 §8.3/§8.4; 12.1 |
 | D77 | 12.2 ставит unit/UID/группы/выключенную службу; 12.6 — статику, обновление/откат и сохранение web-конфига/TLS/учёток/enable. Обновление не включает выключенную web-службу; ошибка web не затрагивает proxy/TUI. Каждый PR с `src/`/`packaging/` — soak по D57. | Issue #27 §8.4; 12.1 |
+
+## Выпуск v0.1.0 — 4 декабря 2026 года
+
+| ID | Решение | Основание |
+| --- | --- | --- |
+| D78 | Приёмка M12 принята. Первый публичный выпуск — v0.1.0 с этапами M00–M12; уточняет D71. Номер версии в `Cargo.toml` не меняется, `bin/angara` должен совпасть с прошедшим часовой soak. `LICENSE` прикладывается к выпуску отдельным файлом; добавить его в архив нужно отдельной задачей после выпуска, с новым soak по D57. | Владелец, 04.12.2026; [Issue #34](https://github.com/AlexiVladSmol/Angara2/issues/34) |
