@@ -1,7 +1,7 @@
 ## Задача
 
 Issue: #...
-Роль автора: DeepSeek V4.1 Flash 1017 / ChatGPT Astra 6.2 (документация).
+Роль автора: DeepSeek V4.1 Flash 1017 / Claude Opus 5.5 (документация, задания).
 Base SHA:
 Head SHA, на котором выполнены проверки:
 
