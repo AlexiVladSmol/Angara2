@@ -50,6 +50,23 @@ grep -q '^KillMode=control-group$' "$TOP/systemd/angara.service"
 grep -q '^TimeoutStopSec=315s$' "$TOP/systemd/angara.service"
 grep -q 'ANGARA_PATCH' "$TOP/licenses/THIRD_PARTY_NOTICES.md"
 
+# The project license is shipped at the archive root and recorded in the
+# manifest with the same content as the repository copy.
+[ -f "$TOP/LICENSE" ] || fail "archive has no LICENSE"
+cmp -s "$TOP/LICENSE" "$REPO_DIR/LICENSE" || fail "archive LICENSE differs from repository"
+python3 - "$TOP/manifest.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as handle:
+    manifest = json.load(handle)
+entry = next((item for item in manifest["files"] if item["path"] == "LICENSE"), None)
+if entry is None:
+    raise SystemExit("manifest has no LICENSE entry")
+if entry["mode"] != "0644":
+    raise SystemExit(f"manifest LICENSE mode is {entry['mode']}, expected 0644")
+PY
+
 # No operator material or recoverable secrets in the archive.
 if tar -tzf "$ARCHIVE" | grep -E '(^|/)(users\.toml|m05-users\.local\.toml|angara\.toml|.*\.pem|.*\.key|.*\.p12|.*\.pfx|proxy\.log|target/)' \
     | grep -vE '/config/angara\.toml\.default$' >/dev/null; then
@@ -63,6 +80,39 @@ if python3 "$TMP/tampered/verify_manifest.py" --root "$TMP/tampered" --quiet 2>/
     fail "tampered binary passed manifest verification"
 fi
 rm -rf "$TMP/tampered"
+
+# Tampered LICENSE content is rejected by the manifest hash.
+cp -a "$TOP" "$TMP/tampered-license"
+printf 'x' >>"$TMP/tampered-license/LICENSE"
+if python3 "$TMP/tampered-license/verify_manifest.py" \
+    --root "$TMP/tampered-license" --quiet 2>/dev/null; then
+    fail "tampered LICENSE passed manifest verification"
+fi
+rm -rf "$TMP/tampered-license"
+
+# A release without LICENSE and without its manifest entry is rejected by
+# the verifier's required-file list.
+cp -a "$TOP" "$TMP/no-license"
+rm -f "$TMP/no-license/LICENSE"
+python3 - "$TMP/no-license/manifest.json" <<'PY'
+import json
+import sys
+
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8") as handle:
+    manifest = json.load(handle)
+manifest["files"] = [
+    entry for entry in manifest["files"] if entry["path"] != "LICENSE"
+]
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump(manifest, handle, indent=2, sort_keys=True)
+    handle.write("\n")
+PY
+if python3 "$TMP/no-license/verify_manifest.py" \
+    --root "$TMP/no-license" --quiet 2>/dev/null; then
+    fail "release without LICENSE passed manifest verification"
+fi
+rm -rf "$TMP/no-license"
 
 # Wrong external hash is rejected before activation.
 if "$TOP/install.sh" --archive "$ARCHIVE" --sha256 \
