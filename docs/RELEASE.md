@@ -39,6 +39,7 @@ angara-0.1.0-linux-x86_64-<source-short-sha>/
   docs/RELEASE.md
   RELEASE_CHECKLIST.md
   README.md
+  LICENSE
   examples/minimal.toml
   examples/multi-listener.toml
   examples/m02-policy.toml
@@ -74,8 +75,10 @@ measured result. Do not describe a single build as reproducible by itself.
 --filter-platform x86_64-unknown-linux-gnu`, copies LICENSE/NOTICE/COPYING
 files shipped by each crate, writes a generated note when a crate ships no
 separate file, and includes the local hyper patch description. Angara itself
-is MIT-licensed (`LICENSE` in the repository root); the generator still skips
-the `angara` package, so the archive does not ship that file yet.
+is MIT-licensed: `LICENSE` is copied from the repository root to the archive
+root, while the notices generator still skips the `angara` package. In v0.1.0
+the file was attached to the release as a separate asset; starting with this
+change it is part of the archive.
 
 ## A and B builds for upgrade testing
 

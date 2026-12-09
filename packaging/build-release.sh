@@ -185,6 +185,7 @@ install -m 0644 "$REPO_DIR/docs/screenshots/m11-narrow.png" "$DIST/docs/screensh
 install -m 0644 "$REPO_DIR/docs/RELEASE.md" "$DIST/docs/RELEASE.md"
 install -m 0644 "$REPO_DIR/RELEASE_CHECKLIST.md" "$DIST/RELEASE_CHECKLIST.md"
 install -m 0644 "$REPO_DIR/README.md" "$DIST/README.md"
+install -m 0644 "$REPO_DIR/LICENSE" "$DIST/LICENSE"
 install -m 0644 "$SOURCE_DIR/Cargo.lock" "$DIST/provenance/Cargo.lock"
 install -m 0644 "$HYPER_PATCH" "$DIST/provenance/ANGARA_PATCH.md"
 

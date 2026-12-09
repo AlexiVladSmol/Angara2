@@ -20,6 +20,7 @@ REQUIRED = {
     "systemd/angara-control.service",
     "install.sh",
     "angaractl",
+    "LICENSE",
     "config/angara.toml.default",
     "examples/m08-operations-https-basic.toml",
     "docs/ADMIN_GUIDE.md",
