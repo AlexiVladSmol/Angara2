@@ -721,6 +721,8 @@ API v1 не имеет операции закрытия. Экран «Соед�
 | B11 | `tests/m12_web_load.sh` + `tests/m12/web_acceptance.py load` + `tests/m12_web_auth.rs`: sessions/SSE/writer budget | Нагрузка на стенде | DeepSeek/CI; стенд — владелец | Лимиты; RSS ≤64 MiB, FD ≤256, API p95 ≤100 ms, proxy throughput ≥95% baseline, p95 latency ≤110%; baseline — медиана трёх прогонов |
 | B12 | `tests/m08/install.sh`/`tests/m08/upgrade.sh`/`tests/m12/systemd_web.sh` | Firefox/Chromium, wide/narrow, keyboard, screenshots | DeepSeek/CI; браузер — владелец | Архив/обновление/откат сохраняют web-состояние; сценарий #27 воспроизводится |
 
+С M13 по D81 критерий B06 меняется: активный CONNECT заблокированного пользователя закрывается (задача T4). По D80 B03 расширяется режимом доступа к полям соединений (задача T5). См. [M13_TUI2_TOFU](M13_TUI2_TOFU.md).
+
 B11-пороги приняты по ревью 29.11.2026. Baseline для B11 — медиана трёх
 прогонов на одном стенде; B07-«3 s» измеряется от подтверждённого API `applied` до
 события/отрисовки в обеих панелях на исправной связи.
