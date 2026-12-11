@@ -34,7 +34,15 @@ pub fn draw(frame: &mut Frame<'_>, model: &ViewModel) {
     } else if let Some(preview) = &model.preview {
         draw_preview(frame, area, preview);
     } else if let Some(form) = &model.form {
-        draw_form(frame, area, form);
+        let preview = model.block_until_preview();
+        draw_form(
+            frame,
+            area,
+            form,
+            preview
+                .as_ref()
+                .map(|(line, error)| (line.as_str(), *error)),
+        );
     }
 }
 
@@ -934,7 +942,12 @@ fn draw_preview(frame: &mut Frame<'_>, area: Rect, preview: &crate::tui::viewmod
     draw_centered(frame, area, 74, 18, " Предпросмотр ", lines);
 }
 
-fn draw_form(frame: &mut Frame<'_>, area: Rect, form: &crate::tui::viewmodel::Form) {
+fn draw_form(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    form: &crate::tui::viewmodel::Form,
+    preview: Option<(&str, bool)>,
+) {
     let mut lines = Vec::new();
     for (index, field) in form.fields.iter().enumerate() {
         let value = if field.secret {
@@ -944,6 +957,12 @@ fn draw_form(frame: &mut Frame<'_>, area: Rect, form: &crate::tui::viewmodel::Fo
         };
         let marker = if index == form.focus { ">" } else { " " };
         lines.push(Line::from(format!("{marker} {:<28} {value}", field.label)));
+    }
+    if let Some((line, error)) = preview {
+        lines.push(Line::from(Span::styled(
+            line.to_owned(),
+            Style::default().fg(if error { ERROR } else { MUTED }),
+        )));
     }
     lines.push(Line::from(""));
     if let Some(error) = &form.error {

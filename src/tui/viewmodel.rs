@@ -523,8 +523,9 @@ impl ViewModel {
                 section: self.access_section.to_owned(),
             }),
             Screen::Config => commands.push(Command::RefreshConfig),
-            Screen::Events => commands.push(Command::RefreshEvents),
-            Screen::Overview | Screen::Routes => {}
+            // The event list is updated by the subscription; a cursorless
+            // refresh would replace it with the oldest page.
+            Screen::Events | Screen::Overview | Screen::Routes => {}
         }
         commands
     }
@@ -754,6 +755,16 @@ impl ViewModel {
     }
 
     pub fn apply_error(&mut self, error: ApiError) {
+        self.apply_error_with_form(error, true);
+    }
+
+    /// A failed periodic or event-driven refresh must not write its error
+    /// into an unrelated form that is open in the foreground.
+    pub fn apply_background_error(&mut self, error: ApiError) {
+        self.apply_error_with_form(error, false);
+    }
+
+    fn apply_error_with_form(&mut self, error: ApiError, affect_form: bool) {
         self.pending = false;
         self.error = Some(error.message.clone());
         self.status_message = format!(
@@ -766,7 +777,7 @@ impl ViewModel {
                 format!(" [{}]", error.fields.join(", "))
             }
         );
-        if let Some(form) = self.form.as_mut() {
+        if affect_form && let Some(form) = self.form.as_mut() {
             form.error = Some(error.message);
             if error.code == crate::control_protocol::ErrorCode::Conflict
                 && matches!(form.kind, FormKind::AddUser | FormKind::ChangePassword)
@@ -861,9 +872,18 @@ impl ViewModel {
                 .field("Логин", username, false)
                 .field("До (30m/2h/7d/RFC 3339, пусто = бессрочно)", "", false)
                 .hint(
-                    "Относительный срок считается по часам TUI; Enter — сохранить · Esc — отмена",
+                    "Срок: 1m..365d; RFC 3339 без верхнего предела; считается по часам TUI · Enter — сохранить · Esc — отмена",
                 ),
         );
+    }
+
+    /// Live preview of the parsed block deadline for the open block form.
+    pub fn block_until_preview(&self) -> Option<(String, bool)> {
+        let form = self.form.as_ref()?;
+        if !matches!(form.kind, FormKind::SetBlock { .. }) {
+            return None;
+        }
+        Some(block_until_status(&form.value(1), Utc::now()))
     }
 
     pub fn start_clear_user_block(&mut self) {
@@ -1345,6 +1365,15 @@ fn parse_block_until(input: &str) -> Result<Option<String>, String> {
     parse_block_until_at(input, Utc::now())
 }
 
+/// One display line for the block form: the resolved deadline or the error.
+fn block_until_status(input: &str, now: DateTime<Utc>) -> (String, bool) {
+    match parse_block_until_at(input, now) {
+        Ok(None) => ("бессрочная блокировка".to_owned(), false),
+        Ok(Some(until)) => (format!("→ {until}"), false),
+        Err(message) => (message, true),
+    }
+}
+
 fn parse_block_until_at(input: &str, now: DateTime<Utc>) -> Result<Option<String>, String> {
     let value = input.trim();
     if value.is_empty() {
@@ -1761,11 +1790,73 @@ mod tests {
     #[test]
     fn block_until_rejects_zero_invalid_past_and_overflow() {
         let now = fixed_now();
-        for value in ["0m", "abc", "1x", "2026-12-11T11:59:59Z"] {
+        for value in [
+            "0m",
+            "abc",
+            "1x",
+            "2026-12-11T11:59:59Z",
+            "2026-12-12T10:00:00",
+        ] {
             assert!(parse_block_until_at(value, now).is_err(), "{value}");
         }
         assert!(parse_block_until_at("100000000000000000000d", now).is_err());
         assert!(parse_block_until_at("366d", now).is_err());
+    }
+
+    #[test]
+    fn block_until_status_shows_resolved_deadline_and_errors() {
+        let now = fixed_now();
+        assert_eq!(
+            block_until_status("", now),
+            ("бессрочная блокировка".to_owned(), false)
+        );
+        assert_eq!(
+            block_until_status("30m", now),
+            ("→ 2026-12-11T12:30:00Z".to_owned(), false)
+        );
+        assert_eq!(
+            block_until_status("bad", now),
+            ("срок: укажите 30m, 2h, 7d или RFC 3339".to_owned(), true)
+        );
+    }
+
+    #[test]
+    fn block_until_preview_is_only_present_for_the_block_form() {
+        let mut model = ViewModel::new();
+        model.start_add_user();
+        assert!(model.block_until_preview().is_none());
+        model.form = None;
+        model.start_block_form();
+        model.form.as_mut().unwrap().fields[1].value = Zeroizing::new("30m".to_owned());
+        let (line, error) = model.block_until_preview().unwrap();
+        assert!(!error);
+        assert!(line.starts_with("→ "));
+    }
+
+    #[test]
+    fn background_error_keeps_the_open_form_untouched() {
+        let mut model = ViewModel::new();
+        model.start_add_user();
+        model.apply_background_error(crate::control_protocol::ApiError::new(
+            crate::control_protocol::ErrorCode::Internal,
+            "writer unavailable",
+        ));
+        assert!(model.form.as_ref().unwrap().error.is_none());
+        assert!(model.error.is_some());
+    }
+
+    #[test]
+    fn foreground_error_is_shown_in_the_open_form() {
+        let mut model = ViewModel::new();
+        model.start_add_user();
+        model.apply_error(crate::control_protocol::ApiError::new(
+            crate::control_protocol::ErrorCode::Internal,
+            "writer unavailable",
+        ));
+        assert_eq!(
+            model.form.as_ref().unwrap().error.as_deref(),
+            Some("writer unavailable")
+        );
     }
 
     #[test]
@@ -1848,6 +1939,11 @@ mod tests {
                 .any(|command| matches!(command, crate::tui::client::Command::RefreshAll { .. }))
         );
         model.switch_screen(Screen::Overview);
+        assert!(matches!(
+            model.timer_commands().as_slice(),
+            [crate::tui::client::Command::RefreshStatus]
+        ));
+        model.switch_screen(Screen::Events);
         assert!(matches!(
             model.timer_commands().as_slice(),
             [crate::tui::client::Command::RefreshStatus]

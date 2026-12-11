@@ -130,11 +130,13 @@ pub enum Update {
     Reload(ReloadOutcome),
     Preview(AccessPreview),
     Error(ApiError),
+    /// Failure of a periodic or event-driven refresh.
+    BackgroundError(ApiError),
 }
 
 /// Handle used by the terminal loop.
 pub struct Client {
-    commands: SyncSender<Command>,
+    commands: SyncSender<(Command, bool)>,
     updates: Receiver<Update>,
     stopped: Arc<AtomicBool>,
     in_flight: Arc<AtomicUsize>,
@@ -182,8 +184,18 @@ impl Client {
 
     /// Queues one command without blocking the terminal.
     pub fn send(&self, command: Command) {
+        self.enqueue(command, false);
+    }
+
+    /// Queues a periodic or event-driven command. Its failure is reported in
+    /// the status line but never written into an open foreground form.
+    pub fn send_background(&self, command: Command) {
+        self.enqueue(command, true);
+    }
+
+    fn enqueue(&self, command: Command, background: bool) {
         self.in_flight.fetch_add(1, Ordering::AcqRel);
-        if self.commands.try_send(command).is_err() {
+        if self.commands.try_send((command, background)).is_err() {
             self.in_flight.fetch_sub(1, Ordering::AcqRel);
         }
     }
@@ -207,16 +219,24 @@ impl Drop for Client {
 
 fn request_loop(
     socket: PathBuf,
-    commands: Receiver<Command>,
+    commands: Receiver<(Command, bool)>,
     updates: SyncSender<Update>,
     stopped: Arc<AtomicBool>,
     in_flight: Arc<AtomicUsize>,
 ) {
-    while let Ok(command) = commands.recv() {
+    while let Ok((command, background)) = commands.recv() {
         if stopped.load(Ordering::Acquire) {
             return;
         }
         for update in execute(&socket, command) {
+            let update = if background {
+                match update {
+                    Update::Error(error) => Update::BackgroundError(error),
+                    other => other,
+                }
+            } else {
+                update
+            };
             if updates.send(update).is_err() {
                 return;
             }

@@ -145,14 +145,14 @@ fn run_terminal(
         if let (Some(interval), Some(deadline)) = (refresh, next_refresh)
             && Instant::now() >= deadline
         {
-            if client.is_busy() {
-                next_refresh = Some(Instant::now() + Duration::from_millis(200));
-            } else {
+            let now = Instant::now();
+            let busy = client.is_busy();
+            if !busy {
                 for command in model.timer_commands() {
-                    client.send(command);
+                    client.send_background(command);
                 }
-                next_refresh = Some(Instant::now() + interval);
             }
+            next_refresh = Some(next_refresh_deadline(now, interval, busy));
         }
         terminal.draw(|frame| view::draw(frame, &model))?;
         match event::poll(std::time::Duration::from_millis(100)) {
@@ -168,6 +168,15 @@ fn run_terminal(
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         }
+    }
+}
+
+/// Retry quickly while a request is in flight, otherwise wait one interval.
+fn next_refresh_deadline(now: Instant, interval: Duration, busy: bool) -> Instant {
+    if busy {
+        now + Duration::from_millis(200)
+    } else {
+        now + interval
     }
 }
 
@@ -191,11 +200,11 @@ fn apply_update(model: &mut ViewModel, update: Update, client: &Client) {
             match kind {
                 crate::control_protocol::EventKind::UsersSaved
                 | crate::control_protocol::EventKind::BlockExpired => {
-                    client.send(Command::RefreshUsers {
+                    client.send_background(Command::RefreshUsers {
                         query: model.filter.clone(),
                         offset: model.offset_for(Screen::Users),
                     });
-                    client.send(Command::RefreshBlocks {
+                    client.send_background(Command::RefreshBlocks {
                         query: model.filter.clone(),
                         offset: model.offset_for(Screen::Blocks),
                     });
@@ -203,33 +212,37 @@ fn apply_update(model: &mut ViewModel, update: Update, client: &Client) {
                 crate::control_protocol::EventKind::ConfigSaved
                 | crate::control_protocol::EventKind::ConfigApplied
                 | crate::control_protocol::EventKind::ConfigRejected => {
-                    client.send(model.refresh_all_command());
+                    client.send_background(model.refresh_all_command());
                 }
                 crate::control_protocol::EventKind::Resync => {
-                    client.send(model.refresh_all_command());
+                    client.send_background(model.refresh_all_command());
                 }
             }
         }
         Update::Resync => {
             model.status_message = "пропущены события · обновляю снимок".to_owned();
-            client.send(model.refresh_all_command());
+            client.send_background(model.refresh_all_command());
         }
         Update::Write(outcome) => {
             model.apply_write(outcome);
-            client.send(model.refresh_all_command());
+            client.send_background(model.refresh_all_command());
         }
         Update::Reload(outcome) => {
             model.apply_reload(outcome);
-            client.send(model.refresh_all_command());
+            client.send_background(model.refresh_all_command());
         }
         Update::Preview(preview) => model.apply_preview(preview),
         Update::Error(error) => {
             model.apply_error(error);
-            client.send(Command::RefreshConfig);
+            client.send_background(Command::RefreshConfig);
+        }
+        Update::BackgroundError(error) => {
+            model.apply_background_error(error);
+            client.send_background(Command::RefreshConfig);
         }
     }
     if refresh_all {
-        client.send(model.refresh_all_command());
+        client.send_background(model.refresh_all_command());
     }
 }
 
@@ -761,6 +774,34 @@ mod tests {
         let error = io::Error::other("terminal closed");
         assert!(exit_code(0, Err(error)).is_err());
     }
+    #[test]
+    fn refresh_deadline_retries_quickly_only_while_busy() {
+        let now = Instant::now();
+        let interval = Duration::from_secs(10);
+        assert_eq!(
+            next_refresh_deadline(now, interval, true),
+            now + Duration::from_millis(200)
+        );
+        assert_eq!(next_refresh_deadline(now, interval, false), now + interval);
+    }
+
+    #[test]
+    fn background_refresh_error_is_not_written_into_an_open_form() {
+        let client = test_client();
+        let mut model = ViewModel::new();
+        model.start_add_user();
+        apply_update(
+            &mut model,
+            Update::BackgroundError(ApiError::new(
+                crate::control_protocol::ErrorCode::Internal,
+                "writer unavailable",
+            )),
+            &client,
+        );
+        assert!(model.form.as_ref().unwrap().error.is_none());
+        assert!(model.error.is_some());
+    }
+
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
@@ -841,8 +882,6 @@ mod tests {
     }
 
     fn snapshot_for_keys() -> crate::control_protocol::Snapshot {
-        let mut model = ViewModel::new();
-        model.snapshot = None;
         crate::control_protocol::Snapshot {
             proxy: crate::control_protocol::ProxySnapshot {
                 api_version: 1,
