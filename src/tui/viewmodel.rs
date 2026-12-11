@@ -3,6 +3,7 @@
 //! This module deliberately has no Ratatui or Crossterm imports. Tests drive
 //! the same transitions the terminal uses.
 
+use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use zeroize::Zeroizing;
 
 use crate::connections::ConnectionRow;
@@ -59,6 +60,32 @@ impl Screen {
             Self::Events => 7,
         }
     }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Overview => Self::Routes,
+            Self::Routes => Self::Connections,
+            Self::Connections => Self::Users,
+            Self::Users => Self::Blocks,
+            Self::Blocks => Self::Access,
+            Self::Access => Self::Config,
+            Self::Config => Self::Events,
+            Self::Events => Self::Overview,
+        }
+    }
+
+    pub fn previous(self) -> Self {
+        match self {
+            Self::Overview => Self::Events,
+            Self::Routes => Self::Overview,
+            Self::Connections => Self::Routes,
+            Self::Users => Self::Connections,
+            Self::Blocks => Self::Users,
+            Self::Access => Self::Blocks,
+            Self::Config => Self::Access,
+            Self::Events => Self::Config,
+        }
+    }
 }
 
 /// Pending destructive operation.
@@ -105,6 +132,7 @@ pub struct Field {
     pub label: &'static str,
     pub value: Zeroizing<String>,
     pub secret: bool,
+    pub choices: Option<&'static [&'static str]>,
 }
 
 /// Active form.
@@ -146,6 +174,22 @@ impl Form {
             label,
             value: Zeroizing::new(value),
             secret,
+            choices: None,
+        });
+        self
+    }
+
+    fn choice(
+        mut self,
+        label: &'static str,
+        value: impl Into<String>,
+        choices: &'static [&'static str],
+    ) -> Self {
+        self.fields.push(Field {
+            label,
+            value: Zeroizing::new(value.into()),
+            secret: false,
+            choices: Some(choices),
         });
         self
     }
@@ -172,6 +216,9 @@ impl Form {
 
     pub fn push(&mut self, character: char) {
         if let Some(field) = self.fields.get_mut(self.focus) {
+            if field.choices.is_some() {
+                return;
+            }
             let limit = if field.secret {
                 SECRET_FIELD_BYTES
             } else {
@@ -185,9 +232,37 @@ impl Form {
     }
 
     pub fn backspace(&mut self) {
-        if let Some(field) = self.fields.get_mut(self.focus) {
+        if let Some(field) = self.fields.get_mut(self.focus)
+            && field.choices.is_none()
+        {
             field.value.pop();
         }
+    }
+
+    pub fn has_choices(&self) -> bool {
+        self.fields
+            .get(self.focus)
+            .is_some_and(|field| field.choices.is_some())
+    }
+
+    pub fn adjust_choice(&mut self, delta: i32) -> bool {
+        let Some(field) = self.fields.get_mut(self.focus) else {
+            return false;
+        };
+        let Some(choices) = field.choices else {
+            return false;
+        };
+        if choices.is_empty() {
+            return false;
+        }
+        let current = choices
+            .iter()
+            .position(|choice| *choice == field.value.as_str())
+            .unwrap_or(0);
+        let next = (current as i32 + delta).rem_euclid(choices.len() as i32) as usize;
+        field.value = Zeroizing::new(choices[next].to_owned());
+        self.error = None;
+        true
     }
 
     fn value(&self, index: usize) -> String {
@@ -422,6 +497,34 @@ impl ViewModel {
         }
     }
 
+    /// Commands for the periodic refresh timer.
+    ///
+    /// The timer never requests a full snapshot; it refreshes the status and
+    /// the data used by the current screen.
+    pub fn timer_commands(&self) -> Vec<crate::tui::client::Command> {
+        use crate::tui::client::Command;
+        let mut commands = vec![Command::RefreshStatus];
+        let offset = self.page_offset();
+        match self.screen {
+            Screen::Connections => commands.push(Command::RefreshConnections { offset }),
+            Screen::Users => commands.push(Command::RefreshUsers {
+                query: self.filter.clone(),
+                offset,
+            }),
+            Screen::Blocks => commands.push(Command::RefreshBlocks {
+                query: self.filter.clone(),
+                offset,
+            }),
+            Screen::Access => commands.push(Command::RefreshAccess {
+                section: self.access_section.to_owned(),
+            }),
+            Screen::Config => commands.push(Command::RefreshConfig),
+            Screen::Events => commands.push(Command::RefreshEvents),
+            Screen::Overview | Screen::Routes => {}
+        }
+        commands
+    }
+
     pub fn page_offset(&self) -> usize {
         self.page[self.screen.index()] * 100
     }
@@ -564,7 +667,7 @@ impl ViewModel {
     pub fn apply_event(&mut self, event: Event) {
         self.event_cursor = self.event_cursor.max(event.cursor);
         self.events.push(event);
-        if self.events.len() > 256 {
+        if self.events.len() > 512 {
             self.events.remove(0);
         }
         self.clamp_selection();
@@ -729,24 +832,56 @@ impl ViewModel {
     }
 
     pub fn start_block_form(&mut self) {
-        let username = self
-            .users
-            .get(self.selected_index())
-            .or_else(|| {
-                self.blocks.get(self.selected_index()).and_then(|block| {
-                    self.users
-                        .iter()
-                        .find(|user| user.username == block.username)
-                })
-            })
-            .map(|user| user.username.clone())
-            .unwrap_or_default();
+        match self.screen {
+            Screen::Users => {
+                let username = self
+                    .users
+                    .get(self.selected_index())
+                    .map(|user| user.username.clone());
+                self.start_block_form_for(username.as_deref().unwrap_or_default());
+            }
+            Screen::Blocks => {
+                let username = self
+                    .blocks
+                    .get(self.selected_index())
+                    .map(|block| block.username.clone());
+                self.start_block_form_for(username.as_deref().unwrap_or_default());
+            }
+            _ => self.start_block_form_for(""),
+        }
+    }
+
+    fn start_block_form_for(&mut self, username: &str) {
         self.form = Some(
             Form::new(FormKind::SetBlock { permanent: false }, "Блокировка")
                 .field("Логин", username, false)
-                .field("До (RFC 3339, пусто = бессрочно)", "", false)
-                .hint("Пример: 2026-11-27T18:00:00Z или 2026-11-27T21:00:00+03:00"),
+                .field("До (30m/2h/7d/RFC 3339, пусто = бессрочно)", "", false)
+                .hint(
+                    "Относительный срок считается по часам TUI; Enter — сохранить · Esc — отмена",
+                ),
         );
+    }
+
+    pub fn start_clear_user_block(&mut self) {
+        let Some(user) = self.users.get(self.selected_index()) else {
+            self.status_message = "сначала выберите пользователя".to_owned();
+            return;
+        };
+        if user.block == "active" {
+            self.status_message = "пользователь не заблокирован".to_owned();
+            return;
+        }
+        self.confirm = Some(Confirm {
+            title: "Снять блокировку".to_owned(),
+            detail: format!(
+                "Снять блокировку с {}? Пароль и ACL сохраняются.",
+                user.username
+            ),
+            pending: Pending::ClearBlock {
+                username: user.username.clone(),
+                expected_version: self.users_version().unwrap_or_default(),
+            },
+        });
     }
 
     pub fn start_block_edit(&mut self) {
@@ -759,7 +894,7 @@ impl ViewModel {
         let permanent = block.kind == "permanent";
         let mut form = Form::new(FormKind::SetBlock { permanent }, "Изменить блокировку")
             .field("Логин", block.username.clone(), false)
-            .field("До (RFC 3339, пусто = бессрочно)", until, false)
+            .field("До (30m/2h/7d/RFC 3339, пусто = бессрочно)", until, false)
             .hint("Пустое поле делает блокировку бессрочной");
         form.subject = Some(block.username);
         self.form = Some(form);
@@ -782,26 +917,30 @@ impl ViewModel {
             Some(rule) => (
                 Form::new(FormKind::IpRule { index }, "Изменить IP-правило")
                     .field("ID", rule.id.clone(), false)
-                    .field("Действие (allow/deny)", rule.action.clone(), false)
+                    .choice(
+                        "Действие (allow/deny)",
+                        rule.action.clone(),
+                        &["allow", "deny"],
+                    )
                     .field("Сети через запятую", rule.networks.join(","), false)
-                    .field(
+                    .choice(
                         "allow_special (true/false)",
                         rule.allow_special.to_string(),
-                        false,
+                        &["true", "false"],
                     ),
                 Some(rule),
             ),
             None => (
                 Form::new(FormKind::IpRule { index: None }, "Новое IP-правило")
                     .field("ID", "", false)
-                    .field("Действие (allow/deny)", "deny", false)
+                    .choice("Действие (allow/deny)", "deny", &["allow", "deny"])
                     .field("Сети через запятую", "", false)
-                    .field("allow_special (true/false)", "false", false),
+                    .choice("allow_special (true/false)", "false", &["true", "false"]),
                 None,
             ),
         };
         form.rule_base = None;
-        form.hint = "Enter — предпросмотр · Esc — отмена".to_owned();
+        form.hint = "↑/↓ — поля · ←/→ — значения · Enter — предпросмотр · Esc — отмена".to_owned();
         let _ = base;
         self.form = Some(form);
     }
@@ -814,8 +953,12 @@ impl ViewModel {
             .unwrap_or_else(|| "deny".to_owned());
         self.form = Some(
             Form::new(FormKind::IpDefault, "ip_default")
-                .field("Значение (public_only/deny)", value, false)
-                .hint("Enter — предпросмотр · Esc — отмена"),
+                .choice(
+                    "Значение (public_only/deny)",
+                    value,
+                    &["public_only", "deny"],
+                )
+                .hint("←/→ — значение · Enter — предпросмотр · Esc — отмена"),
         );
     }
 
@@ -828,7 +971,11 @@ impl ViewModel {
             Some(rule) => (
                 Form::new(FormKind::Rule { index }, "Изменить правило")
                     .field("ID", rule.id.clone(), false)
-                    .field("Действие (allow/deny)", rule.action.clone(), false)
+                    .choice(
+                        "Действие (allow/deny)",
+                        rule.action.clone(),
+                        &["allow", "deny"],
+                    )
                     .field(
                         "Точные хосты через запятую",
                         rule.host_exact.clone().unwrap_or_default().join(","),
@@ -849,7 +996,7 @@ impl ViewModel {
             None => (
                 Form::new(FormKind::Rule { index: None }, "Новое правило")
                     .field("ID", "", false)
-                    .field("Действие (allow/deny)", "deny", false)
+                    .choice("Действие (allow/deny)", "deny", &["allow", "deny"])
                     .field("Точные хосты через запятую", "", false)
                     .field("Суффиксы хостов через запятую", "", false)
                     .field("Пользователи через запятую", "", false),
@@ -858,7 +1005,7 @@ impl ViewModel {
         };
         form.rule_base = base;
         form.hint =
-            "Пустой список хостов означает any · Enter — предпросмотр · Esc — отмена".to_owned();
+            "↑/↓ — поля · ←/→ — allow/deny · Enter — предпросмотр · Esc — отмена".to_owned();
         self.form = Some(form);
     }
 
@@ -1047,9 +1194,16 @@ impl ViewModel {
             self.restore_form(form, "логин не может быть пустым");
             return None;
         }
-        let until = form.value(1);
+        let until_input = form.value(1);
+        let until = match parse_block_until(&until_input) {
+            Ok(until) => until,
+            Err(message) => {
+                self.restore_form(form, &message);
+                return None;
+            }
+        };
         let expected = self.users_version()?;
-        Some(((!until.is_empty()).then_some(until), expected))
+        Some((until, expected))
     }
 
     pub fn take_source_fields(&mut self) -> Option<(Option<String>, Option<usize>, String)> {
@@ -1173,6 +1327,57 @@ impl ViewModel {
     }
 }
 
+/// Parses a block end time relative to now.
+///
+/// Accepted forms: `30m`, `2h`, `7d`, an RFC 3339 timestamp with an explicit
+/// offset, or an empty value for a permanent block.
+fn parse_block_until(input: &str) -> Result<Option<String>, String> {
+    parse_block_until_at(input, Utc::now())
+}
+
+fn parse_block_until_at(input: &str, now: DateTime<Utc>) -> Result<Option<String>, String> {
+    let value = input.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let mut chars = value.chars();
+    if let Some(unit) = chars.next_back()
+        && matches!(unit, 'm' | 'h' | 'd')
+    {
+        let digits = chars.as_str();
+        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err("срок: укажите 30m, 2h, 7d или RFC 3339".to_owned());
+        }
+        let amount = digits
+            .parse::<u64>()
+            .map_err(|_| "срок слишком большой".to_owned())?;
+        let multiplier = match unit {
+            'm' => 60_u64,
+            'h' => 60 * 60,
+            'd' => 24 * 60 * 60,
+            _ => unreachable!(),
+        };
+        let seconds = amount
+            .checked_mul(multiplier)
+            .ok_or_else(|| "срок слишком большой".to_owned())?;
+        if seconds == 0 || seconds > 31_536_000 {
+            return Err("срок должен быть от 1m до 365d".to_owned());
+        }
+        let until = now + ChronoDuration::seconds(seconds as i64);
+        return Ok(Some(until.to_rfc3339_opts(SecondsFormat::Secs, true)));
+    }
+    let parsed = DateTime::parse_from_rfc3339(value)
+        .map_err(|_| "срок: укажите 30m, 2h, 7d или RFC 3339".to_owned())?;
+    if parsed.with_timezone(&Utc) <= now {
+        return Err("срок уже прошёл".to_owned());
+    }
+    Ok(Some(
+        parsed
+            .with_timezone(&Utc)
+            .to_rfc3339_opts(SecondsFormat::Secs, true),
+    ))
+}
+
 fn split_list(value: &str) -> Vec<String> {
     value
         .split(',')
@@ -1185,6 +1390,7 @@ fn split_list(value: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeZone;
 
     fn user(name: &str, block: &str) -> UserStatus {
         UserStatus {
@@ -1466,5 +1672,177 @@ mod tests {
         });
         assert!(model.status_message.contains("неизвестен"));
         assert!(model.status_message.contains("поколение 3"));
+    }
+    #[test]
+    fn selection_choices_rotate_and_text_fields_ignore_choices() {
+        let mut form = Form::new(FormKind::Rule { index: None }, "test")
+            .field("ID", "", false)
+            .choice("Действие", "allow", &["allow", "deny"]);
+        form.focus = 1;
+        assert!(form.adjust_choice(1));
+        assert_eq!(form.fields[1].value.as_str(), "deny");
+        form.push('x');
+        assert_eq!(form.fields[1].value.as_str(), "deny");
+        form.adjust_choice(-1);
+        assert_eq!(form.fields[1].value.as_str(), "allow");
+        assert!(form.adjust_choice(1));
+        assert_eq!(form.fields[1].value.as_str(), "deny");
+        form.focus = 0;
+        assert!(!form.adjust_choice(1));
+        form.push('a');
+        assert_eq!(form.fields[0].value.as_str(), "a");
+    }
+
+    fn fixed_now() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 11, 12, 0, 0)
+            .single()
+            .expect("fixed time")
+    }
+
+    #[test]
+    fn block_until_accepts_relative_rfc3339_and_empty_values() {
+        let now = fixed_now();
+        assert_eq!(parse_block_until_at("", now), Ok(None));
+        assert_eq!(
+            parse_block_until_at("30m", now).unwrap().unwrap(),
+            "2026-12-11T12:30:00Z"
+        );
+        assert_eq!(
+            parse_block_until_at("2h", now).unwrap().unwrap(),
+            "2026-12-11T14:00:00Z"
+        );
+        assert_eq!(
+            parse_block_until_at("7d", now).unwrap().unwrap(),
+            "2026-12-18T12:00:00Z"
+        );
+        assert_eq!(
+            parse_block_until_at("2026-12-12T10:00:00+03:00", now)
+                .unwrap()
+                .unwrap(),
+            "2026-12-12T07:00:00Z"
+        );
+    }
+
+    #[test]
+    fn block_until_rejects_zero_invalid_past_and_overflow() {
+        let now = fixed_now();
+        for value in ["0m", "abc", "1x", "2026-12-11T11:59:59Z"] {
+            assert!(parse_block_until_at(value, now).is_err(), "{value}");
+        }
+        assert!(parse_block_until_at("100000000000000000000d", now).is_err());
+        assert!(parse_block_until_at("366d", now).is_err());
+    }
+
+    #[test]
+    fn block_form_reports_invalid_until_without_submitting() {
+        let mut model = ViewModel::new();
+        model.snapshot = Some(snapshot(1));
+        model.start_block_form();
+        model.form.as_mut().unwrap().fields[0].value = Zeroizing::new("alice".to_owned());
+        model.form.as_mut().unwrap().fields[1].value = Zeroizing::new("bad".to_owned());
+        assert!(model.take_block_fields().is_none());
+        assert!(model.form.as_ref().unwrap().error.is_some());
+    }
+
+    #[test]
+    fn block_form_uses_the_selected_object_on_the_current_screen() {
+        let mut model = ViewModel::new();
+        model.switch_screen(Screen::Blocks);
+        model.users = vec![user("alice", "active"), user("bob", "active")];
+        model.blocks = vec![crate::control::BlockStatus {
+            username: "bob".to_owned(),
+            kind: "permanent".to_owned(),
+            blocked_until: None,
+            remaining_seconds: None,
+        }];
+        model.selected[Screen::Blocks.index()] = 0;
+        model.start_block_form();
+        assert_eq!(model.form.as_ref().unwrap().fields[0].value.as_str(), "bob");
+
+        let mut filtered_users = ViewModel::new();
+        filtered_users.switch_screen(Screen::Blocks);
+        filtered_users.users = vec![user("alice", "active")];
+        filtered_users.blocks = vec![crate::control::BlockStatus {
+            username: "bob".to_owned(),
+            kind: "permanent".to_owned(),
+            blocked_until: None,
+            remaining_seconds: None,
+        }];
+        filtered_users.selected[Screen::Blocks.index()] = 0;
+        filtered_users.start_block_form();
+        assert_eq!(
+            filtered_users.form.as_ref().unwrap().fields[0]
+                .value
+                .as_str(),
+            "bob"
+        );
+
+        let mut users = ViewModel::new();
+        users.switch_screen(Screen::Users);
+        users.users = vec![user("alice", "permanent"), user("bob", "active")];
+        users.filter = "ali".to_owned();
+        users.selected[Screen::Users.index()] = 0;
+        users.start_block_form();
+        assert_eq!(
+            users.form.as_ref().unwrap().fields[0].value.as_str(),
+            "alice"
+        );
+        users.start_clear_user_block();
+        assert!(users.confirm.is_some());
+    }
+
+    #[test]
+    fn timer_commands_refresh_status_and_the_current_screen_only() {
+        let mut model = ViewModel::new();
+        model.switch_screen(Screen::Users);
+        model.filter = "ali".to_owned();
+        model.page[Screen::Users.index()] = 1;
+        let commands = model.timer_commands();
+        assert!(matches!(
+            commands[0],
+            crate::tui::client::Command::RefreshStatus
+        ));
+        assert!(matches!(
+            commands[1],
+            crate::tui::client::Command::RefreshUsers { ref query, offset }
+                if query == "ali" && offset == 100
+        ));
+        assert!(
+            !commands
+                .iter()
+                .any(|command| matches!(command, crate::tui::client::Command::RefreshAll { .. }))
+        );
+        model.switch_screen(Screen::Overview);
+        assert!(matches!(
+            model.timer_commands().as_slice(),
+            [crate::tui::client::Command::RefreshStatus]
+        ));
+    }
+
+    #[test]
+    fn timer_refresh_keeps_the_open_form_filter_and_selection() {
+        let mut model = ViewModel::new();
+        model.switch_screen(Screen::Users);
+        model.snapshot = Some(snapshot(1));
+        model.filter = "ali".to_owned();
+        model.apply_users(UsersPage {
+            users: vec![user("alice", "active"), user("bob", "active")],
+            offset: 0,
+            total: 2,
+        });
+        model.select_next();
+        model.start_add_user();
+        model.apply_users(UsersPage {
+            users: vec![
+                user("aaron", "active"),
+                user("alice", "active"),
+                user("bob", "active"),
+            ],
+            offset: 0,
+            total: 3,
+        });
+        assert!(model.form.is_some());
+        assert_eq!(model.filter, "ali");
+        assert_eq!(model.users[model.selected_index()].username, "bob");
     }
 }

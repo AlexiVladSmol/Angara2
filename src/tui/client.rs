@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::Duration;
 
@@ -137,6 +137,7 @@ pub struct Client {
     commands: SyncSender<Command>,
     updates: Receiver<Update>,
     stopped: Arc<AtomicBool>,
+    in_flight: Arc<AtomicUsize>,
 }
 
 impl Client {
@@ -145,13 +146,21 @@ impl Client {
         let (command_tx, command_rx) = sync_channel(COMMAND_QUEUE);
         let (update_tx, update_rx) = sync_channel(UPDATE_QUEUE);
         let stopped = Arc::new(AtomicBool::new(false));
+        let in_flight = Arc::new(AtomicUsize::new(0));
         let request_socket = socket.clone();
         let request_updates = update_tx.clone();
         let request_stopped = Arc::clone(&stopped);
+        let request_in_flight = Arc::clone(&in_flight);
         std::thread::Builder::new()
             .name("angara-tui-request".to_owned())
             .spawn(move || {
-                request_loop(request_socket, command_rx, request_updates, request_stopped)
+                request_loop(
+                    request_socket,
+                    command_rx,
+                    request_updates,
+                    request_stopped,
+                    request_in_flight,
+                )
             })
             .expect("request worker");
         let cursor = Arc::new(std::sync::Mutex::new(0_u64));
@@ -167,12 +176,21 @@ impl Client {
             commands: command_tx,
             updates: update_rx,
             stopped,
+            in_flight,
         }
     }
 
     /// Queues one command without blocking the terminal.
     pub fn send(&self, command: Command) {
-        let _ = self.commands.try_send(command);
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        if self.commands.try_send(command).is_err() {
+            self.in_flight.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Whether a queued or running request may still produce an update.
+    pub fn is_busy(&self) -> bool {
+        self.in_flight.load(Ordering::Acquire) != 0
     }
 
     /// Returns one pending update.
@@ -192,6 +210,7 @@ fn request_loop(
     commands: Receiver<Command>,
     updates: SyncSender<Update>,
     stopped: Arc<AtomicBool>,
+    in_flight: Arc<AtomicUsize>,
 ) {
     while let Ok(command) = commands.recv() {
         if stopped.load(Ordering::Acquire) {
@@ -205,6 +224,7 @@ fn request_loop(
                 return;
             }
         }
+        in_flight.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -874,6 +894,23 @@ mod tests {
                 .expect("write test response");
             stream.write_all(b"\n").expect("write test newline");
         }
+    }
+
+    #[test]
+    fn queued_requests_count_as_busy_without_overcounting_a_full_queue() {
+        use std::sync::mpsc::sync_channel;
+        let (commands, _command_rx) = sync_channel(1);
+        let (_update_tx, updates) = sync_channel(1);
+        let client = Client {
+            commands,
+            updates,
+            stopped: Arc::new(AtomicBool::new(false)),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+        };
+        client.send(Command::RefreshStatus);
+        assert!(client.is_busy());
+        client.send(Command::RefreshStatus);
+        assert_eq!(client.in_flight.load(Ordering::Acquire), 1);
     }
 
     fn refresh_all() -> Command {

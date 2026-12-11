@@ -9,6 +9,7 @@ use std::ffi::OsString;
 use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::auth;
 use crate::config::Config;
@@ -32,7 +33,7 @@ Usage:
   angara check --config <path>
   angara serve --config <path> [--control-read-socket <path>]
   angara control-write --config <path> [--socket <path>] [--read-socket <path>]
-  angara tui [--socket <path>]
+  angara tui [--socket <path>] [--refresh <sec>]
   angara users hash [--password-stdin]
   angara web serve --config <path>
   angara web user <add|passwd|role|revoke|list> [options]
@@ -46,7 +47,7 @@ Usage:
   angara check --config <path>
   angara serve --config <path> [--control-read-socket <path>]
   angara control-write --config <path> [--socket <path>] [--read-socket <path>]
-  angara tui [--socket <path>]
+  angara tui [--socket <path>] [--refresh <sec>]
   angara users hash [--password-stdin]
   angara web serve --config <path>
   angara web user <add|passwd|role|revoke|list> [options]
@@ -58,6 +59,8 @@ Commands:
                               (HTTP and HTTPS ingress).
   control-write               Run the privileged local control writer.
   tui                         Open the terminal control panel.
+  tui --refresh <sec>         Refresh status/current screen every 2..300 s
+                              (default 10; 0 disables).
   users hash                  Read a password from the terminal without echo.
   users hash --password-stdin Read exactly one password line from stdin.
   web serve --config <path>   Run the local HTTPS web panel.
@@ -1164,8 +1167,9 @@ fn run_tui<I>(args: I) -> u8
 where
     I: IntoIterator<Item = OsString>,
 {
-    const USAGE: &str = "Usage: angara tui [--socket <path>]";
+    const USAGE: &str = "Usage: angara tui [--socket <path>] [--refresh <sec>]";
     let mut socket = PathBuf::from(crate::control_write::DEFAULT_SOCKET);
+    let mut refresh = Some(Duration::from_secs(10));
     let mut arguments = args.into_iter();
     while let Some(argument) = arguments.next() {
         if argument == "--help" || argument == "-h" {
@@ -1180,11 +1184,42 @@ where
             socket = PathBuf::from(value);
             continue;
         }
+        if argument == "--refresh" {
+            let Some(value) = arguments.next() else {
+                eprintln!("error: после --refresh требуется число секунд");
+                eprintln!("{USAGE}");
+                return EXIT_USAGE;
+            };
+            let value = value.to_string_lossy();
+            match parse_refresh(&value) {
+                Ok(parsed) => refresh = parsed,
+                Err(()) => {
+                    eprintln!("error: --refresh принимает 0 или 2..300 секунд");
+                    eprintln!("{USAGE}");
+                    return EXIT_USAGE;
+                }
+            }
+            continue;
+        }
+        if let Some(value) = argument
+            .to_str()
+            .and_then(|value| value.strip_prefix("--refresh="))
+        {
+            match parse_refresh(value) {
+                Ok(parsed) => refresh = parsed,
+                Err(()) => {
+                    eprintln!("error: --refresh принимает 0 или 2..300 секунд");
+                    eprintln!("{USAGE}");
+                    return EXIT_USAGE;
+                }
+            }
+            continue;
+        }
         eprintln!("error: неподдерживаемый аргумент tui");
         eprintln!("{USAGE}");
         return EXIT_USAGE;
     }
-    match crate::tui::run(&socket) {
+    match crate::tui::run(&socket, refresh) {
         Ok(code) => code,
         Err(error) => {
             eprintln!("error: {error}");
@@ -1197,4 +1232,51 @@ fn usage_error(message: &str) -> u8 {
     eprintln!("error: {message}");
     eprintln!("{USAGE}");
     EXIT_USAGE
+}
+
+fn parse_refresh(value: &str) -> Result<Option<Duration>, ()> {
+    let seconds = value.parse::<u64>().map_err(|_| ())?;
+    match seconds {
+        0 => Ok(None),
+        2..=300 => Ok(Some(Duration::from_secs(seconds))),
+        _ => Err(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EXIT_USAGE, parse_refresh, run};
+    use std::ffi::OsString;
+
+    #[test]
+    fn tui_refresh_bounds_are_strict() {
+        assert_eq!(parse_refresh("0"), Ok(None));
+        assert_eq!(
+            parse_refresh("2").map(|value| value.unwrap().as_secs()),
+            Ok(2)
+        );
+        assert_eq!(
+            parse_refresh("300").map(|value| value.unwrap().as_secs()),
+            Ok(300)
+        );
+        assert!(parse_refresh("1").is_err());
+        assert!(parse_refresh("301").is_err());
+        assert!(parse_refresh("abc").is_err());
+    }
+
+    #[test]
+    fn tui_refresh_rejects_invalid_cli_values() {
+        for value in ["1", "301", "abc"] {
+            let args: Vec<OsString> = ["angara", "tui", "--refresh", value]
+                .into_iter()
+                .map(OsString::from)
+                .collect();
+            assert_eq!(run(args), EXIT_USAGE, "{value}");
+        }
+        let args: Vec<OsString> = ["angara", "tui", "--refresh", "--socket"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        assert_eq!(run(args), EXIT_USAGE);
+    }
 }
