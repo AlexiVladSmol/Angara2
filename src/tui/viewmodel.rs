@@ -21,6 +21,10 @@ const SECRET_FIELD_BYTES: usize = crate::auth::MAX_PASSWORD_BYTES;
 /// One allocation covers the maximum password plus a final four-byte character.
 const SECRET_FIELD_CAPACITY: usize = SECRET_FIELD_BYTES + 4;
 
+/// Shown when the active configuration has no local users file.
+const AUTH_NOT_CONFIGURED: &str =
+    "локальная аутентификация не настроена: добавьте [auth].users_file в конфигурацию";
+
 /// Top-level screens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Screen {
@@ -1179,7 +1183,10 @@ impl ViewModel {
             self.restore_form(form, "пароли не совпадают");
             return None;
         }
-        let expected = self.users_version()?;
+        let Some(expected) = self.users_version() else {
+            self.restore_form(form, AUTH_NOT_CONFIGURED);
+            return None;
+        };
         Some((password, confirmation, expected))
     }
 
@@ -1202,7 +1209,10 @@ impl ViewModel {
                 return None;
             }
         };
-        let expected = self.users_version()?;
+        let Some(expected) = self.users_version() else {
+            self.restore_form(form, AUTH_NOT_CONFIGURED);
+            return None;
+        };
         Some((until, expected))
     }
 
@@ -1562,6 +1572,31 @@ mod tests {
         assert!(model.form.is_some());
         assert!(model.form.as_ref().unwrap().error.is_some());
         assert!(!format!("{:?}", model.form.as_ref().unwrap().title).contains("secret"));
+    }
+
+    #[test]
+    fn add_user_without_auth_keeps_form_and_reports_prerequisite() {
+        let mut model = ViewModel::new();
+        model.start_add_user();
+        let form = model.form.as_mut().unwrap();
+        form.fields[0].value = Zeroizing::new("alice".to_owned());
+        form.fields[1].value = Zeroizing::new("secret".to_owned());
+        form.fields[2].value = Zeroizing::new("secret".to_owned());
+        assert!(model.take_password_fields().is_none());
+        let form = model.form.as_ref().expect("form must stay open");
+        assert_eq!(form.error.as_deref(), Some(AUTH_NOT_CONFIGURED));
+    }
+
+    #[test]
+    fn block_without_auth_keeps_form_and_reports_prerequisite() {
+        let mut model = ViewModel::new();
+        model.start_block_form();
+        let form = model.form.as_mut().unwrap();
+        form.fields[0].value = Zeroizing::new("alice".to_owned());
+        form.fields[1].value = Zeroizing::new("30m".to_owned());
+        assert!(model.take_block_fields().is_none());
+        let form = model.form.as_ref().expect("form must stay open");
+        assert_eq!(form.error.as_deref(), Some(AUTH_NOT_CONFIGURED));
     }
 
     #[test]
