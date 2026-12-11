@@ -34,7 +34,15 @@ pub fn draw(frame: &mut Frame<'_>, model: &ViewModel) {
     } else if let Some(preview) = &model.preview {
         draw_preview(frame, area, preview);
     } else if let Some(form) = &model.form {
-        draw_form(frame, area, form);
+        let preview = model.block_until_preview();
+        draw_form(
+            frame,
+            area,
+            form,
+            preview
+                .as_ref()
+                .map(|(line, error)| (line.as_str(), *error)),
+        );
     }
 }
 
@@ -177,7 +185,7 @@ fn draw_overview(frame: &mut Frame<'_>, area: Rect, model: &ViewModel) {
             Span::styled("CONNECT  ", Style::default().fg(MUTED)),
             Span::raw(status.connect_active.to_string()),
             Span::raw("    "),
-            Span::styled("TLS  ", Style::default().fg(MUTED)),
+            Span::styled("TLS-рукопожатия  ", Style::default().fg(MUTED)),
             Span::raw(status.tls_active.to_string()),
             Span::raw("    "),
             Span::styled("Auth  ", Style::default().fg(MUTED)),
@@ -355,6 +363,7 @@ fn draw_connections(frame: &mut Frame<'_>, area: Rect, model: &ViewModel) {
         model.selected_index(),
         detail,
         model.page_label(model.connections.len(), model.connections_total),
+        "  пусто · соединений нет",
     );
 }
 
@@ -410,6 +419,7 @@ fn draw_users(frame: &mut Frame<'_>, area: Rect, model: &ViewModel) {
             "{} · поиск / · [ ] страницы",
             model.page_label(model.users.len(), model.users_total)
         ),
+        "  пусто · пользователей нет",
     );
 }
 
@@ -458,6 +468,7 @@ fn draw_blocks(frame: &mut Frame<'_>, area: Rect, model: &ViewModel) {
             model.blocks.len(),
             model.blocks_total
         ),
+        "  пусто · блокировок нет",
     );
 }
 
@@ -593,6 +604,7 @@ fn draw_access(frame: &mut Frame<'_>, area: Rect, model: &ViewModel) {
             "{} · v — раздел · a/e/d · J/K",
             model.page_label(items.len(), page.total.max(items.len()))
         ),
+        "  пусто · правил нет",
     );
 }
 
@@ -718,9 +730,15 @@ fn draw_events(frame: &mut Frame<'_>, area: Rect, model: &ViewModel) {
                 .map(|kind| format!("{kind:?}"))
                 .unwrap_or_else(|| "все".to_owned())
         ),
+        if model.events.is_empty() {
+            "Событий нет: журнал действий администратора в памяти, не трафик."
+        } else {
+            "Нет событий с выбранным фильтром; f — сменить фильтр."
+        },
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_list_detail(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -729,6 +747,7 @@ fn draw_list_detail(
     selected: usize,
     detail: Option<Vec<String>>,
     footer: String,
+    empty_text: &str,
 ) {
     let (list_area, detail_area) = if area.width >= 100 {
         let chunks = Layout::default()
@@ -747,7 +766,7 @@ fn draw_list_detail(
     };
     let list_items = if items.is_empty() {
         vec![ListItem::new(Line::from(Span::styled(
-            "  пусто",
+            empty_text,
             Style::default().fg(MUTED),
         )))]
     } else {
@@ -793,6 +812,19 @@ fn draw_list_detail(
     }
 }
 
+fn screen_hint(screen: Screen) -> &'static str {
+    match screen {
+        Screen::Overview => "←/→ экраны · r обновить",
+        Screen::Routes => "←/→ экраны · r обновить",
+        Screen::Connections => "↑/↓ строки · [ ] страницы · r обновить",
+        Screen::Users => "↑/↓ · a · e/p · b блок · u снять",
+        Screen::Blocks => "↑/↓ · a/e изменить · d/x снять",
+        Screen::Access => "↑/↓ · a/e/d · J/K · v раздел · i ip_default",
+        Screen::Config => "c проверить · A применить · r обновить",
+        Screen::Events => "↑/↓ · f фильтр · события writer-а, не трафик",
+    }
+}
+
 fn draw_footer(frame: &mut Frame<'_>, area: Rect, model: &ViewModel) {
     let search = if model.search_active {
         format!("/{}", model.filter)
@@ -808,19 +840,23 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, model: &ViewModel) {
         ),
         Span::raw("  "),
         Span::styled(search, Style::default().fg(ACCENT)),
-        Span::raw("  ·  Ctrl+P палитра · ? справка · q выход"),
+        Span::raw("  ·  Ctrl+P палитра"),
     ]);
-    let error = model
-        .error
-        .as_ref()
-        .map(|error| {
+    let hint = model.error.as_ref().map_or_else(
+        || {
+            Line::from(vec![
+                Span::styled(screen_hint(model.screen), Style::default().fg(MUTED)),
+                Span::raw("  ·  ? справка · q выход"),
+            ])
+        },
+        |error| {
             Line::from(Span::styled(
                 format!(" ! {error}"),
                 Style::default().fg(ERROR),
             ))
-        })
-        .unwrap_or_else(|| Line::from(""));
-    frame.render_widget(Paragraph::new(vec![line, error]), area);
+        },
+    );
+    frame.render_widget(Paragraph::new(vec![line, hint]), area);
 }
 
 fn draw_palette(frame: &mut Frame<'_>, area: Rect) {
@@ -844,17 +880,21 @@ fn draw_palette(frame: &mut Frame<'_>, area: Rect) {
 fn draw_help(frame: &mut Frame<'_>, area: Rect) {
     let lines = vec![
         Line::from("Навигация"),
+        Line::from("  ←/→      предыдущий/следующий экран"),
+        Line::from("  ↑/↓      выбор строки или поля формы"),
         Line::from("  /        поиск по текущему списку"),
         Line::from("  [ ]      предыдущая/следующая страница"),
-        Line::from("  j/k ↑/↓  выбор строки"),
         Line::from("  PgUp/PgDn быстрый переход"),
         Line::from("  1..8     экраны, Ctrl+P палитра, q выход"),
         Line::from(""),
-        Line::from("Действия"),
+        Line::from("Формы и действия"),
+        Line::from("  Tab/Shift+Tab ↑/↓ — поля; ←/→/Space — значения"),
+        Line::from("  Enter подтвердить · Esc отмена"),
         Line::from("  a добавить · e изменить · d удалить"),
+        Line::from("  b блокировать · u снять на экране «Пользователи»"),
         Line::from("  J/K переместить правило · v раздел ACL · i ip_default"),
         Line::from("  c проверить · A применить · f фильтр событий"),
-        Line::from("  Enter открыть/проверить · Esc отмена"),
+        Line::from("  --refresh 0|2..300 — период автообновления (10 с)"),
         Line::from(""),
         Line::from("Пароль вводится скрыто и не попадает в argv, env или журнал."),
         Line::from("Сохранение и применение — разные состояния: проверяйте поколение."),
@@ -902,7 +942,12 @@ fn draw_preview(frame: &mut Frame<'_>, area: Rect, preview: &crate::tui::viewmod
     draw_centered(frame, area, 74, 18, " Предпросмотр ", lines);
 }
 
-fn draw_form(frame: &mut Frame<'_>, area: Rect, form: &crate::tui::viewmodel::Form) {
+fn draw_form(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    form: &crate::tui::viewmodel::Form,
+    preview: Option<(&str, bool)>,
+) {
     let mut lines = Vec::new();
     for (index, field) in form.fields.iter().enumerate() {
         let value = if field.secret {
@@ -912,6 +957,12 @@ fn draw_form(frame: &mut Frame<'_>, area: Rect, form: &crate::tui::viewmodel::Fo
         };
         let marker = if index == form.focus { ">" } else { " " };
         lines.push(Line::from(format!("{marker} {:<28} {value}", field.label)));
+    }
+    if let Some((line, error)) = preview {
+        lines.push(Line::from(Span::styled(
+            line.to_owned(),
+            Style::default().fg(if error { ERROR } else { MUTED }),
+        )));
     }
     lines.push(Line::from(""));
     if let Some(error) = &form.error {

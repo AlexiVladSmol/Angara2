@@ -10,6 +10,7 @@ pub mod viewmodel;
 use std::io;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::SyncSender;
+use std::time::{Duration, Instant};
 
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -31,7 +32,7 @@ static TERMINATION_SIGNAL: AtomicI32 = AtomicI32::new(0);
 ///
 /// Returns `0` for a normal quit, or `128 + signal` when the process was
 /// asked to terminate with `SIGHUP`, `SIGQUIT` or `SIGTERM`.
-pub fn run(socket: &std::path::Path) -> io::Result<u8> {
+pub fn run(socket: &std::path::Path, refresh: Option<Duration>) -> io::Result<u8> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -40,7 +41,7 @@ pub fn run(socket: &std::path::Path) -> io::Result<u8> {
     }
     install_signal_handlers()?;
     let mut terminal = ratatui::init();
-    let result = run_terminal(&mut terminal, socket);
+    let result = run_terminal(&mut terminal, socket, refresh);
     ratatui::restore();
     let signal = TERMINATION_SIGNAL.swap(0, Ordering::SeqCst);
     exit_code(signal, result)
@@ -121,11 +122,16 @@ async fn wait_for_signal(ready: SyncSender<io::Result<()>>) -> io::Result<()> {
 
 use std::io::IsTerminal;
 
-fn run_terminal(terminal: &mut DefaultTerminal, socket: &std::path::Path) -> io::Result<()> {
+fn run_terminal(
+    terminal: &mut DefaultTerminal,
+    socket: &std::path::Path,
+    refresh: Option<Duration>,
+) -> io::Result<()> {
     let client = Client::start(socket.to_path_buf());
     let mut model = ViewModel::new();
     model.set_connected(false);
     client.send(model.refresh_all_command());
+    let mut next_refresh = refresh.map(|interval| Instant::now() + interval);
     loop {
         if TERMINATION_SIGNAL.load(Ordering::SeqCst) != 0 {
             return Ok(());
@@ -135,6 +141,18 @@ fn run_terminal(terminal: &mut DefaultTerminal, socket: &std::path::Path) -> io:
         }
         if model.should_quit {
             return Ok(());
+        }
+        if let (Some(interval), Some(deadline)) = (refresh, next_refresh)
+            && Instant::now() >= deadline
+        {
+            let now = Instant::now();
+            let busy = client.is_busy();
+            if !busy {
+                for command in model.timer_commands() {
+                    client.send_background(command);
+                }
+            }
+            next_refresh = Some(next_refresh_deadline(now, interval, busy));
         }
         terminal.draw(|frame| view::draw(frame, &model))?;
         match event::poll(std::time::Duration::from_millis(100)) {
@@ -150,6 +168,15 @@ fn run_terminal(terminal: &mut DefaultTerminal, socket: &std::path::Path) -> io:
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         }
+    }
+}
+
+/// Retry quickly while a request is in flight, otherwise wait one interval.
+fn next_refresh_deadline(now: Instant, interval: Duration, busy: bool) -> Instant {
+    if busy {
+        now + Duration::from_millis(200)
+    } else {
+        now + interval
     }
 }
 
@@ -173,11 +200,11 @@ fn apply_update(model: &mut ViewModel, update: Update, client: &Client) {
             match kind {
                 crate::control_protocol::EventKind::UsersSaved
                 | crate::control_protocol::EventKind::BlockExpired => {
-                    client.send(Command::RefreshUsers {
+                    client.send_background(Command::RefreshUsers {
                         query: model.filter.clone(),
                         offset: model.offset_for(Screen::Users),
                     });
-                    client.send(Command::RefreshBlocks {
+                    client.send_background(Command::RefreshBlocks {
                         query: model.filter.clone(),
                         offset: model.offset_for(Screen::Blocks),
                     });
@@ -185,33 +212,37 @@ fn apply_update(model: &mut ViewModel, update: Update, client: &Client) {
                 crate::control_protocol::EventKind::ConfigSaved
                 | crate::control_protocol::EventKind::ConfigApplied
                 | crate::control_protocol::EventKind::ConfigRejected => {
-                    client.send(model.refresh_all_command());
+                    client.send_background(model.refresh_all_command());
                 }
                 crate::control_protocol::EventKind::Resync => {
-                    client.send(model.refresh_all_command());
+                    client.send_background(model.refresh_all_command());
                 }
             }
         }
         Update::Resync => {
             model.status_message = "пропущены события · обновляю снимок".to_owned();
-            client.send(model.refresh_all_command());
+            client.send_background(model.refresh_all_command());
         }
         Update::Write(outcome) => {
             model.apply_write(outcome);
-            client.send(model.refresh_all_command());
+            client.send_background(model.refresh_all_command());
         }
         Update::Reload(outcome) => {
             model.apply_reload(outcome);
-            client.send(model.refresh_all_command());
+            client.send_background(model.refresh_all_command());
         }
         Update::Preview(preview) => model.apply_preview(preview),
         Update::Error(error) => {
             model.apply_error(error);
-            client.send(Command::RefreshConfig);
+            client.send_background(Command::RefreshConfig);
+        }
+        Update::BackgroundError(error) => {
+            model.apply_background_error(error);
+            client.send_background(Command::RefreshConfig);
         }
     }
     if refresh_all {
-        client.send(model.refresh_all_command());
+        client.send_background(model.refresh_all_command());
     }
 }
 
@@ -357,6 +388,14 @@ fn handle_key(model: &mut ViewModel, key: KeyEvent, client: &Client) {
             model.switch_screen(Screen::Events);
             client.send(model.search_command());
         }
+        KeyCode::Right => {
+            model.switch_screen(model.screen.next());
+            client.send(model.search_command());
+        }
+        KeyCode::Left => {
+            model.switch_screen(model.screen.previous());
+            client.send(model.search_command());
+        }
         KeyCode::Down | KeyCode::Char('j') => model.select_next(),
         KeyCode::Up | KeyCode::Char('k') => model.select_previous(),
         KeyCode::PageDown => model.select_page(1),
@@ -393,6 +432,12 @@ fn handle_key(model: &mut ViewModel, key: KeyEvent, client: &Client) {
         KeyCode::Char('a') => action_add(model, client),
         KeyCode::Char('e') | KeyCode::Char('p') if model.screen == Screen::Users => {
             action_edit(model);
+        }
+        KeyCode::Char('b') if model.screen == Screen::Users => {
+            model.start_block_form();
+        }
+        KeyCode::Char('u') if model.screen == Screen::Users => {
+            model.start_clear_user_block();
         }
         KeyCode::Char('e') => action_edit(model),
         KeyCode::Char('d') => action_delete(model),
@@ -494,6 +539,17 @@ fn handle_form_key(model: &mut ViewModel, key: KeyEvent, client: &Client) {
         }
         KeyCode::Tab => form.focus_next(false),
         KeyCode::BackTab => form.focus_next(true),
+        KeyCode::Up => form.focus_next(true),
+        KeyCode::Down => form.focus_next(false),
+        KeyCode::Left => {
+            form.adjust_choice(-1);
+        }
+        KeyCode::Right => {
+            form.adjust_choice(1);
+        }
+        KeyCode::Char(' ') if form.has_choices() => {
+            form.adjust_choice(1);
+        }
         KeyCode::Enter => {
             if let Some((kind, username)) = model.take_submission() {
                 submit(model, client, kind, username);
@@ -705,6 +761,9 @@ fn _protocol_types(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::control_protocol::UserStatus;
+    use crate::tui::viewmodel::Field;
+    use zeroize::Zeroizing;
 
     #[test]
     fn signal_code_wins_over_normal_and_error_results() {
@@ -714,5 +773,166 @@ mod tests {
         assert_eq!(exit_code(SIGNAL_HUP, Err(error)).unwrap(), 129);
         let error = io::Error::other("terminal closed");
         assert!(exit_code(0, Err(error)).is_err());
+    }
+    #[test]
+    fn refresh_deadline_retries_quickly_only_while_busy() {
+        let now = Instant::now();
+        let interval = Duration::from_secs(10);
+        assert_eq!(
+            next_refresh_deadline(now, interval, true),
+            now + Duration::from_millis(200)
+        );
+        assert_eq!(next_refresh_deadline(now, interval, false), now + interval);
+    }
+
+    #[test]
+    fn background_refresh_error_is_not_written_into_an_open_form() {
+        let client = test_client();
+        let mut model = ViewModel::new();
+        model.start_add_user();
+        apply_update(
+            &mut model,
+            Update::BackgroundError(ApiError::new(
+                crate::control_protocol::ErrorCode::Internal,
+                "writer unavailable",
+            )),
+            &client,
+        );
+        assert!(model.form.as_ref().unwrap().error.is_none());
+        assert!(model.error.is_some());
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn test_client() -> Client {
+        Client::start(std::path::PathBuf::from("/tmp/angara-tui-missing.sock"))
+    }
+
+    #[test]
+    fn arrows_switch_screens_and_stay_inactive_while_searching() {
+        let client = test_client();
+        let mut model = ViewModel::new();
+        handle_key(&mut model, key(KeyCode::Right), &client);
+        assert_eq!(model.screen, Screen::Routes);
+        handle_key(&mut model, key(KeyCode::Right), &client);
+        assert_eq!(model.screen, Screen::Connections);
+        handle_key(&mut model, key(KeyCode::Left), &client);
+        assert_eq!(model.screen, Screen::Routes);
+        model.search_active = true;
+        handle_key(&mut model, key(KeyCode::Right), &client);
+        assert_eq!(model.screen, Screen::Routes);
+    }
+
+    #[test]
+    fn form_arrows_focus_fields_and_rotate_choices() {
+        let client = test_client();
+        let mut model = ViewModel::new();
+        model.switch_screen(Screen::Access);
+        model.start_ip_default_form();
+        handle_key(&mut model, key(KeyCode::Right), &client);
+        assert_eq!(
+            model.form.as_ref().unwrap().fields[0].value.as_str(),
+            "public_only"
+        );
+        handle_key(&mut model, key(KeyCode::Char(' ')), &client);
+        assert_eq!(
+            model.form.as_ref().unwrap().fields[0].value.as_str(),
+            "deny"
+        );
+        model.form.as_mut().unwrap().fields.push(Field {
+            label: "other",
+            value: Zeroizing::new(String::new()),
+            secret: false,
+            choices: None,
+        });
+        handle_key(&mut model, key(KeyCode::Down), &client);
+        assert_eq!(model.form.as_ref().unwrap().focus, 1);
+        handle_key(&mut model, key(KeyCode::Up), &client);
+        assert_eq!(model.form.as_ref().unwrap().focus, 0);
+    }
+
+    #[test]
+    fn users_screen_starts_block_and_clear_actions() {
+        let client = test_client();
+        let mut model = ViewModel::new();
+        model.switch_screen(Screen::Users);
+        model.snapshot = Some(snapshot_for_keys());
+        model.users = vec![
+            UserStatus {
+                username: "alice".to_owned(),
+                block: "active".to_owned(),
+                blocked_until: None,
+                remaining_seconds: None,
+            },
+            UserStatus {
+                username: "bob".to_owned(),
+                block: "permanent".to_owned(),
+                blocked_until: None,
+                remaining_seconds: None,
+            },
+        ];
+        model.selected[Screen::Users.index()] = 1;
+        handle_key(&mut model, key(KeyCode::Char('b')), &client);
+        assert_eq!(model.form.as_ref().unwrap().fields[0].value.as_str(), "bob");
+        model.form = None;
+        handle_key(&mut model, key(KeyCode::Char('u')), &client);
+        assert!(model.confirm.is_some());
+    }
+
+    fn snapshot_for_keys() -> crate::control_protocol::Snapshot {
+        crate::control_protocol::Snapshot {
+            proxy: crate::control_protocol::ProxySnapshot {
+                api_version: 1,
+                instance_id: "test".to_owned(),
+                generation: 1,
+                config_version: "sha256:00".to_owned(),
+                users_version: Some("sha256:11".to_owned()),
+                config_path: "/etc/angara/angara.toml".to_owned(),
+                users_path: None,
+                status: crate::control::StatusSnapshot {
+                    lifecycle: crate::control::Lifecycle::Running,
+                    generation: 1,
+                    config_version: "sha256:00".to_owned(),
+                    users_version: Some("sha256:11".to_owned()),
+                    live_generations: 1,
+                    uptime_ms: 1,
+                    worker_threads: 1,
+                    listeners: Vec::new(),
+                    egress: Vec::new(),
+                    max_client_connections: 1,
+                    max_connections: 1,
+                    client_active: 0,
+                    outbound_active: 0,
+                    tls_active: 0,
+                    connect_active: 0,
+                    auth_active: 0,
+                    dns_active: 0,
+                    pool_idle: 0,
+                    pool_leased: 0,
+                    reload_busy: false,
+                    last_reload: None,
+                },
+                access: crate::control::AccessSummary {
+                    source_allow: Vec::new(),
+                    rule_count: 0,
+                    ip_rule_count: 0,
+                    ip_default: "deny".to_owned(),
+                },
+                routing: crate::control_protocol::RoutingSummary {
+                    default_egress: "system".to_owned(),
+                    default_parent: None,
+                    rule_count: 0,
+                },
+                counters: crate::control_protocol::CounterSummary::default(),
+                user_count: 0,
+                block_count: 0,
+                connection_count: 0,
+                limits: crate::control_protocol::ApiLimits::default(),
+            },
+            event_cursor: 0,
+            writable: true,
+        }
     }
 }
